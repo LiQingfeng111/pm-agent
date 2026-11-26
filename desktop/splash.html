@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>启动中</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: #0c1017; color: #e8eef7;
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    overflow: hidden; user-select: none;
+    -webkit-app-region: drag;
+  }
+  body {
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    padding: 28px;
+  }
+  .logo {
+    width: 54px; height: 54px; border-radius: 15px;
+    background: linear-gradient(135deg, #5b8dff, #8b6bff);
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 18px; color: #fff;
+    box-shadow: 0 6px 28px rgba(91, 141, 255, .45);
+    margin-bottom: 18px;
+  }
+  h1 {
+    margin: 0 0 6px; font-size: 17px; font-weight: 650;
+    letter-spacing: -.2px;
+  }
+  .sub { font-size: 12px; color: #6c8099; margin-bottom: 22px; }
+
+  .spinner {
+    width: 26px; height: 26px;
+    border: 2px solid rgba(91, 141, 255, .18);
+    border-top-color: #5b8dff;
+    border-radius: 50%;
+    animation: spin .8s linear infinite;
+    margin-bottom: 20px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #boot-log {
+    width: 100%; max-height: 150px; overflow-y: auto;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 10.5px; line-height: 1.6; color: #4a5a6f;
+    background: #11161f; border: 1px solid #232c39;
+    border-radius: 9px; padding: 9px 11px;
+    white-space: pre-wrap; word-break: break-all;
+    -webkit-app-region: no-drag;
+  }
+  #boot-log:empty { display: none; }
+
+  #boot-error {
+    display: none;
+    width: 100%; margin-top: 12px;
+    background: rgba(255, 107, 107, .09);
+    border: 1px solid rgba(255, 107, 107, .34);
+    border-radius: 9px; padding: 11px 13px;
+    -webkit-app-region: no-drag;
+  }
+  #boot-error .t { font-size: 12.5px; font-weight: 650; color: #ffb8b8; margin-bottom: 5px; }
+  #boot-error .d {
+    font-size: 10.5px; line-height: 1.65; color: #c99;
+    font-family: ui-monospace, Consolas, monospace;
+    max-height: 190px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-all;
+  }
+</style>
+</head>
+<body>
+  <div class="logo">PM</div>
+  <h1>产品经理智能体</h1>
+  <div class="sub">正在启动本地服务…</div>
+  <div class="spinner"></div>
+  <div id="boot-log"></div>
+  <div id="boot-error">
+    <div class="t"></div>
+    <div class="d"></div>
+  </div>
+</body>
+</html>

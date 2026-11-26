@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dist-desktop/
+webapp/dist/
+webapp/tsconfig.tsbuildinfo
+__pycache__/
+*.pyc
+.env
+data/
+tools/
+*.log

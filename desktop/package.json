@@ -1,0 +1,57 @@
+{
+  "name": "pm-agent-desktop",
+  "version": "1.0.0",
+  "description": "PM Agent Desktop",
+  "main": "main.js",
+  "author": "pm-agent",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win --x64",
+    "pack": "electron-builder --win --x64 --dir"
+  },
+  "devDependencies": {
+    "electron": "^32.2.5",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.pmagent.desktop",
+    "productName": "PMAgent",
+    "forceCodeSigning": false,
+    "win": {
+      "signAndEditExecutable": false,
+      "verifyUpdateCodeSignature": false,
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "PMAgent-${version}.exe",
+      "requestExecutionLevel": "user"
+    },
+    "directories": {
+      "output": "../dist-desktop"
+    },
+    "files": [
+      "main.js",
+      "splash.html"
+    ],
+    "extraResources": [
+      {
+        "from": "../web",
+        "to": "web"
+      },
+      {
+        "from": "../app",
+        "to": "backend/app"
+      },
+      {
+        "from": "../.env",
+        "to": "backend/.env"
+      }
+    ]
+  }
+}

@@ -1,0 +1,38 @@
+# 依赖与缓存
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 构建产物
+dist-desktop/
+webapp/dist/
+webapp/tsconfig.tsbuildinfo
+*.asar
+
+# 配置与密钥（重要：不要提交 .env）
+.env
+.env.local
+desktop/config.json
+
+# 运行数据
+data/
+*.db
+*.db-shm
+*.db-wal
+data/projects/
+tools/
+*.log
+_be.log
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# 测试临时
+data/_*.mjs
+data/*.png

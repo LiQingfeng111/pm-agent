@@ -1,0 +1,960 @@
+"""五阶段状态机引擎：澄清 → PRD → 蓝图 → 对齐 → 执行。全部以事件流输出。"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, AsyncIterator
+
+from . import prompts
+from .config import STAGE_LABELS, settings
+from .llm import LLMError, llm
+from .search import compact_results, deep_search
+from .store_pg import PgStore
+from .vector_service import VectorService
+
+
+class Engine:
+    def __init__(self, store: PgStore):
+        self.store = store
+        self.vectors = VectorService(store)
+
+    # ================= 公共工具 =================
+
+    def _project(self, pid: str) -> dict:
+        p = self.store.get_project(pid)
+        if not p:
+            raise KeyError(f"项目不存在：{pid}")
+        return p
+
+    def _history_text(self, pid: str, limit: int = 24) -> str:
+        msgs = self.store.list_messages(pid, limit=limit)
+        lines: list[str] = []
+        for m in msgs:
+            if m["kind"] in ("note",):
+                continue
+            who = "用户" if m["role"] == "user" else "PM"
+            text = m.get("plain") or ""
+            if not text:
+                p = m.get("payload") or {}
+                text = (p.get("reply") or p.get("summary") or p.get("title") or "")[:400]
+            if text:
+                lines.append(f"{who}：{text[:600]}")
+        return "\n".join(lines[-20:])
+
+    @staticmethod
+    def _ev_status(text: str) -> dict:
+        return {"type": "status", "text": text}
+
+    def _ev_state(self, p: dict) -> dict:
+        return {
+            "type": "state",
+            "project": {
+                "id": p["id"],
+                "title": p["title"],
+                "idea": p["idea"],
+                "stage": p["stage"],
+                "completeness": p["completeness"],
+                "turn": p["turn"],
+                "memory": p.get("memory") or [],
+                "prd": p.get("prd") or {},
+                "blueprint": p.get("blueprint") or {},
+                "exec": p.get("exec") or {},
+                "stack": p.get("stack") or {},
+            },
+        }
+
+    # ================= 1. 澄清 =================
+
+    async def _analyze(self, p: dict, user_text: str) -> dict:
+        slots = (p.get("prd") or {}).get("_slots") or {}
+        user = f"""产品原始想法：{p['idea']}
+
+已确认的需求槽位（可能为空）：
+{prompts.fmt_json(slots)}
+
+长期记忆（用户偏好与硬约束）：
+{chr(10).join(p.get('memory') or []) or '（暂无）'}
+
+最近对话：
+{self._history_text(p['id']) or '（首轮）'}
+
+用户刚才说的话：
+{user_text or '（用户点了「开始澄清」，还没说话）'}
+
+请完成本轮澄清分析。"""
+        return await llm.chat_json(prompts.DISCOVERY_SYSTEM, user, temperature=0.3)
+
+    async def stage_discovery(self, pid: str, user_text: str) -> AsyncIterator[dict]:
+        p = self._project(pid)
+        yield self._ev_status("产品经理正在拆解你的需求…")
+
+        # 语义比对：这轮说法与项目核心需求是否还在同一话题上。
+        # 只作为给模型的提示，最终判定仍由模型给出（模型能看到完整上下文）。
+        drift_hint = ""
+        if (user_text or "").strip():
+            try:
+                sim = await self.vectors.topic_similarity(pid, user_text)
+                if sim:
+                    drift_hint = (
+                        f"\n\n【系统提示·语义相似度】本轮说法与此前核心需求"
+                        f"「{sim['previous']}」的相似度为 {sim['score']}"
+                        f"（阈值 {settings.EMBED_MIN_SCORE}，低于即视为换了话题）。"
+                        + ("疑似换了话题，请重点判断 topic_conflict。"
+                           if sim["drift"] else "语义上仍在同一话题。")
+                    )
+            except Exception as e:  # noqa: BLE001 - 语义比对失败不影响主流程
+                print(f"[engine] 话题相似度计算失败：{e}")
+
+        try:
+            data = await self._analyze(p, user_text + drift_hint if drift_hint else user_text)
+        except LLMError as e:
+            yield {"type": "error", "text": f"模型调用失败：{e}"}
+            return
+
+        slots = data.get("slots") or {}
+        completeness = int(max(0, min(100, data.get("completeness") or 0)))
+        questions = [q for q in (data.get("questions") or []) if isinstance(q, dict)][:3]
+        understanding = (data.get("understanding") or "").strip()
+        reply = (data.get("reply") or "").strip()
+        # 「我的理解」只在 reply 没有覆盖它时才单独展示，避免同段话说两遍
+        if understanding and reply:
+            head = understanding[:14]
+            if head and head in reply:
+                understanding = ""
+        if not reply:
+            reply = understanding
+            understanding = ""
+        memory_add = [m for m in (data.get("memory_add") or []) if isinstance(m, str)]
+        conflict = bool(data.get("topic_conflict"))
+
+        prd = p.get("prd") or {}
+        # 话题冲突时保住原槽位，避免被新话题静默覆盖
+        if not conflict:
+            prd["_slots"] = slots
+        ready = bool(data.get("ready_for_prd")) and not conflict
+
+        self.store.update_project(
+            pid, prd_json=prd, completeness=completeness,
+            turn=p["turn"] + 1,
+            title=p["title"] if p["turn"] > 0 else (data.get("understanding") or p["title"])[:30],
+        )
+        if memory_add:
+            self.store.append_memory(pid, memory_add)
+            # 新记忆立刻补向量，供后续轮次语义召回
+            try:
+                await self.vectors.index_project_memories(pid)
+            except Exception as e:  # noqa: BLE001
+                print(f"[engine] 记忆向量化失败：{e}")
+
+        # 首轮把当前说法记成话题基线（后续靠它算漂移）
+        if p["turn"] == 0 and not conflict:
+            try:
+                base = (understanding or reply or p["idea"])[:500]
+                await self.vectors.update_topic(pid, base)
+            except Exception as e:  # noqa: BLE001
+                print(f"[engine] 话题基线写入失败：{e}")
+
+        msg = self.store.add_message(
+            pid, "assistant", "questions",
+            {
+                "reply": reply or understanding,
+                "understanding": understanding,
+                "slots": prd.get("_slots") or slots,
+                "missing": data.get("missing") or [],
+                "ready_for_prd": ready,
+                "topic_conflict": conflict,
+                "questions": questions,
+                "completeness": completeness,
+            },
+            plain=reply or understanding,
+        )
+        yield {"type": "message", "message": msg}
+        yield self._ev_state(self._project(pid))
+
+        if ready:
+            yield {
+                "type": "note",
+                "text": "需求已经足够清晰，可以直接出 PRD 草稿了。也可以再补充几句再生成。",
+                "action": "gen_prd",
+            }
+
+    # ================= 2. PRD =================
+
+    async def stage_prd(self, pid: str, user_text: str = "") -> AsyncIterator[dict]:
+        p = self._project(pid)
+        slots = (p.get("prd") or {}).get("_slots") or {}
+        prev = {k: v for k, v in (p.get("prd") or {}).items() if not k.startswith("_")}
+
+        yield self._ev_status("正在起草 PRD（需求文档）…")
+        user = f"""产品原始想法：{p['idea']}
+
+需求澄清结论：
+{prompts.fmt_json(slots)}
+
+长期记忆（用户偏好与硬约束）：
+{chr(10).join(p.get('memory') or []) or '（暂无）'}
+
+上一版 PRD（如为空则是首版）：
+{prompts.fmt_json(prev) if prev else '（首版）'}
+
+用户本轮补充或修改意见：
+{user_text or '（无，按澄清结论直接成稿）'}
+
+请输出完整 PRD。若是迭代，务必落实用户的修改意见，未被要求改动的部分保持不变。"""
+        try:
+            data = await llm.chat_json(prompts.PRD_SYSTEM, user, temperature=0.35, max_tokens=5000)
+        except LLMError as e:
+            yield {"type": "error", "text": f"PRD 生成失败：{e}"}
+            return
+
+        data["_slots"] = slots
+        ver = self.store.add_version(pid, "prd", data, note=user_text[:120] or "初稿")
+        self.store.update_project(pid, prd_json=data, stage="prd")
+        if data.get("title"):
+            self.store.update_project(pid, title=str(data["title"])[:40])
+
+        self.store.append_memory(pid, [f"产品定位：{data.get('one_liner','')}"[:120]])
+
+        msg = self.store.add_message(
+            pid, "assistant", "prd",
+            {"prd": data, "version": ver, "note": user_text[:200]},
+            plain=f"PRD v{ver}：{data.get('one_liner','')}",
+        )
+        yield {"type": "message", "message": msg}
+        yield self._ev_state(self._project(pid))
+        yield {
+            "type": "note",
+            "text": f"PRD v{ver} 已生成。看完可以直接说「改哪里」，我再出 v{ver + 1}；没问题就进入方案设计。",
+            "action": "gen_blueprint",
+        }
+
+    # ================= 3. 蓝图 =================
+
+    async def stage_blueprint(self, pid: str, user_text: str = "") -> AsyncIterator[dict]:
+        p = self._project(pid)
+        prd = {k: v for k, v in (p.get("prd") or {}).items() if not k.startswith("_")}
+        if not prd:
+            yield {"type": "error", "text": "还没有 PRD，先出 PRD 再设计方案。"}
+            return
+        prev = {k: v for k, v in (p.get("blueprint") or {}).items() if not k.startswith("_")}
+
+        # --- 联网调研 ---
+        yield self._ev_status("正在联网检索同类产品与技术选型…")
+        web_text = ""
+        web_results: list[dict] = []
+        try:
+            plan = await llm.chat_json(
+                prompts.SEARCH_PLAN_SYSTEM,
+                f"产品 PRD 摘要：{prd.get('one_liner','')}\n核心能力：{[f.get('name') for f in prd.get('mvp_features', [])][:8]}",
+                temperature=0.3, max_tokens=400,
+            )
+            queries = [q for q in (plan.get("queries") or []) if isinstance(q, str)][:3]
+            if not queries:
+                queries = [f"{prd.get('title','AI Agent')} 同类产品", "AI agent 技术选型 2025"]
+        except LLMError:
+            queries = [f"{prd.get('title','AI Agent')} 同类产品", "大模型 Agent 技术选型"]
+
+        bundle = await deep_search(queries, settings.SEARCH_TOP_K, read_pages=2)
+        web_text = bundle.get("text", "")
+        web_results = bundle.get("results", [])[:8]
+
+        # 语义复用：以前抓过的相近资料直接补充进来，减少重复抓取与重复推理
+        reused: list[dict] = []
+        try:
+            await self.vectors.index_search_results()
+            for q in queries[:2]:
+                reused.extend(await self.vectors.search_hits(q, limit=4))
+            # 去重（同一 url 只留最高分）
+            seen: dict[str, dict] = {}
+            for r in reused:
+                u = r.get("url", "")
+                if u and (u not in seen or float(r.get("score") or 0) > float(seen[u].get("score") or 0)):
+                    seen[u] = r
+            reused = sorted(seen.values(), key=lambda x: float(x.get("score") or 0), reverse=True)[:5]
+            if reused:
+                extra = "\n\n【历史抓取过的相关资料（语义匹配，可直接参考）】\n" + "\n".join(
+                    f"- [{r.get('score', 0):.3f}] {r.get('title', '')} {r.get('url', '')}"
+                    for r in reused
+                )
+                web_text += extra
+        except Exception as e:  # noqa: BLE001
+            print(f"[engine] 语义复用检索结果失败：{e}")
+        if web_results:
+            msg = self.store.add_message(
+                pid, "assistant", "web",
+                {"queries": queries, "results": compact_results(web_results, 8),
+                 "summary": f"检索到 {len(web_results)} 条参考，用于支撑选型判断（可点开核对）。"},
+                plain=f"联网检索：{'；'.join(queries)}",
+            )
+            yield {"type": "message", "message": msg}
+
+        yield self._ev_status("正在画工作流图…")
+        ctx = f"""PRD：
+{prompts.fmt_json(prd)}
+
+联网检索到的同行做法与技术现状（可作为参考，若与本项目不符可忽略）：
+{web_text or '（检索无结果，按你的经验判断）'}
+
+用户对此方案的要求或修改意见：
+{user_text or '（无）'}
+
+上一版工作流（如为空则是首版）：
+{prompts.fmt_json({'summary': prev.get('summary'), 'nodes': prev.get('nodes'), 'edges': prev.get('edges')}) if prev.get('nodes') else '（首版）'}"""
+
+        graph: dict = {}
+        try:
+            graph = await llm.chat_json(
+                prompts.BLUEPRINT_GRAPH_SYSTEM,
+                ctx + "\n\n请输出工作流图。", temperature=0.4, max_tokens=7000,
+            )
+        except LLMError as e:
+            yield {"type": "error", "text": f"工作流生成失败：{e}"}
+
+        yield self._ev_status("正在比对技术选型…")
+        ctx2 = f"""PRD：
+{prompts.fmt_json(prd)}
+
+工作流摘要：{graph.get('summary') or prev.get('summary') or ''}
+架构风格：{graph.get('architecture_style') or prev.get('architecture_style') or ''}
+
+联网检索到的技术现状：
+{web_text or '（无）'}
+
+用户对此方案的要求或修改意见：
+{user_text or '（无）'}
+
+上一版选型（如为空则是首版）：
+{prompts.fmt_json(prev.get('tech_options')) if prev.get('tech_options') else '（首版）'}"""
+        stack_part: dict = {}
+        try:
+            stack_part = await llm.chat_json(
+                prompts.BLUEPRINT_STACK_SYSTEM,
+                ctx2 + "\n\n请输出技术选型与排期。", temperature=0.4, max_tokens=7000,
+            )
+        except LLMError as e:
+            yield {"type": "error", "text": f"技术选型生成失败：{e}"}
+
+        if not graph and not stack_part:
+            yield {"type": "error", "text": "方案生成失败，请重试或换个说法。"}
+            return
+
+        data = {
+            "summary": graph.get("summary") or prev.get("summary") or "",
+            "architecture_style": graph.get("architecture_style") or prev.get("architecture_style") or "",
+            "nodes": graph.get("nodes") or prev.get("nodes") or [],
+            "edges": graph.get("edges") or prev.get("edges") or [],
+            "tech_options": stack_part.get("tech_options") or prev.get("tech_options") or [],
+            "phases": stack_part.get("phases") or prev.get("phases") or [],
+            "risks": stack_part.get("risks") or prev.get("risks") or [],
+            "effort": stack_part.get("effort") or prev.get("effort") or "",
+        }
+
+        data = self._sanitize_graph(data)
+        data["_web"] = [{"title": r.get("title"), "url": r.get("url")} for r in web_results]
+        if reused:
+            data["_reused"] = [
+                {"title": r.get("title"), "url": r.get("url"),
+                 "score": round(float(r.get("score") or 0), 3)}
+                for r in reused
+            ]
+        data = self._sanitize_stack(data)
+        ver = self.store.add_version(pid, "blueprint", data, note=user_text[:120] or "初稿")
+
+        rec_stack = {
+            opt["layer"]: opt.get("recommended")
+            for opt in (data.get("tech_options") or [])
+            if isinstance(opt, dict) and opt.get("layer")
+        }
+        # 保留用户已手动改过的选择；只有在那一层没有有效选择时才采用新推荐值
+        old_stack = p.get("stack") or {}
+        valid_names = {
+            opt["layer"]: {o["name"] for o in (opt.get("options") or [])}
+            for opt in (data.get("tech_options") or []) if isinstance(opt, dict)
+        }
+        stack: dict[str, str] = {}
+        for layer, rec in rec_stack.items():
+            prev = old_stack.get(layer)
+            stack[layer] = prev if prev in (valid_names.get(layer) or set()) else rec
+        self.store.update_project(pid, blueprint_json=data, stack_json=stack, stage="blueprint")
+
+        msg = self.store.add_message(
+            pid, "assistant", "blueprint",
+            {"blueprint": data, "version": ver},
+            plain=f"方案 v{ver}：{data.get('summary','')}",
+        )
+        yield {"type": "message", "message": msg}
+        yield self._ev_state(self._project(pid))
+        yield {
+            "type": "note",
+            "text": "选型里每层都可以点选替换，选完告诉我「按我选的定」。不满意的直接说改哪儿。",
+            "action": "confirm",
+        }
+
+    @staticmethod
+    def _sanitize_graph(data: dict) -> dict:
+        """清洗节点/边，避免模型给出悬空边导致前端画歪。"""
+        nodes = [n for n in (data.get("nodes") or []) if isinstance(n, dict) and n.get("id")]
+        ids = {str(n["id"]) for n in nodes}
+        clean_nodes = []
+        for i, n in enumerate(nodes):
+            clean_nodes.append({
+                "id": str(n.get("id") or f"n{i}"),
+                "label": str(n.get("label") or "步骤")[:24],
+                "type": str(n.get("type") or "agent"),
+                "lane": str(n.get("lane") or "编排层")[:12],
+                "desc": str(n.get("desc") or "")[:160],
+            })
+        edges = []
+        for e in data.get("edges") or []:
+            if not isinstance(e, dict):
+                continue
+            a, b = str(e.get("from") or ""), str(e.get("to") or "")
+            if a in ids and b in ids and a != b:
+                edges.append({"from": a, "to": b, "label": str(e.get("label") or "")[:30]})
+        data["nodes"] = clean_nodes
+        data["edges"] = edges
+        if not clean_nodes:
+            data["nodes"] = [
+                {"id": "n1", "label": "用户输入", "type": "entry", "lane": "入口层", "desc": "接收需求"},
+                {"id": "n2", "label": "澄清与规划", "type": "agent", "lane": "编排层", "desc": "拆解任务"},
+                {"id": "n3", "label": "模型生成", "type": "llm", "lane": "能力层", "desc": "调用大模型"},
+                {"id": "n4", "label": "结果产出", "type": "output", "lane": "数据层", "desc": "返回结果"},
+            ]
+            data["edges"] = [
+                {"from": "n1", "to": "n2", "label": "原始需求"},
+                {"from": "n2", "to": "n3", "label": "任务"},
+                {"from": "n3", "to": "n4", "label": "结果"},
+            ]
+        return data
+
+    @staticmethod
+    def _trim_name(name: str, limit: int = 64) -> str:
+        """截断技术名时避免切掉右括号导致括号不配对。**
+
+        优先在最后的完整括号处收尾，否则按 limit 硬截。
+        """
+        s = str(name or "").strip()
+        if len(s) <= limit:
+            return s
+        head = s[:limit]
+        if head.count("（") > head.count("）"):
+            cut = head.rfind("（")
+            if cut > 8:
+                return head[:cut].rstrip() + "…"
+        if head.count("(") > head.count(")"):
+            cut = head.rfind("(")
+            if cut > 8:
+                return head[:cut].rstrip() + "…"
+        return head.rstrip() + "…"
+
+    @staticmethod
+    def _sanitize_stack(data: dict) -> dict:
+        """规整选型：保证 recommended 一定落在 options 内，fit 转成 0-100 整数。"""
+        layers: list[dict] = []
+        for raw in data.get("tech_options") or []:
+            if not isinstance(raw, dict):
+                continue
+            layer = str(raw.get("layer") or "").strip()
+            opts_in = [o for o in (raw.get("options") or []) if isinstance(o, dict) and o.get("name")]
+            if not layer or not opts_in:
+                continue
+            opts = []
+            for o in opts_in:
+                try:
+                    fit = int(float(o.get("fit"))) if o.get("fit") not in (None, "") else 0
+                except (TypeError, ValueError):
+                    fit = 0
+                opts.append({
+                    "name": Engine._trim_name(o["name"]),
+                    "why": str(o.get("why") or "")[:260],
+                    "tradeoff": str(o.get("tradeoff") or "")[:180],
+                    "fit": max(0, min(100, fit)),
+                })
+            names = [o["name"] for o in opts]
+            rec = str(raw.get("recommended") or "").strip()
+            if rec not in names:
+                # 模糊匹配：避免模型给了全名而我们截断过
+                hit = next((n for n in names if rec and (rec in n or n.startswith(rec[:12]))), None)
+                rec = hit or max(opts, key=lambda o: o["fit"])["name"]
+            layers.append({"layer": layer[:20], "recommended": rec, "options": opts})
+        data["tech_options"] = layers
+        data["phases"] = [
+            {
+                "name": str(ph.get("name") or "")[:30],
+                "days": ph.get("days") or 0,
+                "output": str(ph.get("output") or "")[:200],
+            }
+            for ph in (data.get("phases") or []) if isinstance(ph, dict) and ph.get("name")
+        ]
+        data["risks"] = [str(r)[:200] for r in (data.get("risks") or []) if r][:6]
+        return data
+
+    # ================= 4. 对齐 =================
+
+    async def stage_align(self, pid: str, user_text: str) -> AsyncIterator[dict]:
+        p = self._project(pid)
+        bp = {k: v for k, v in (p.get("blueprint") or {}).items() if not k.startswith("_")}
+        yield self._ev_status("正在核对你的选型与要求…")
+
+        user = f"""方案（含可选技术栈）：
+{prompts.fmt_json({'summary': bp.get('summary'), 'tech_options': bp.get('tech_options')})}
+
+当前用户已确认的选型（页面勾选的）：
+{prompts.fmt_json(p.get('stack') or {})}
+
+用户说的话：
+{user_text}
+
+判断规则：
+1. 如果用户明确表达了「可以/就这样/按这个来/开工」这类认可，accepted=true。
+2. 如果用户在话里点名了某些技术（例如「用 React」「就用 MySQL」），即使这跟页面勾选的不一致，也算 accepted=true —— 语气是拍板而非质疑。
+   同时把这些点名技术写进 stack_overrides（层名 → 用户点名的技术名），并在 reply 里一句话说明你已按他的话覆盖。
+3. 只有当用户在质疑或要求改方案本身（例如「这个架构太重」「流程不对」「重新设计」）时，accepted=false，并在 changes 里写清要改什么。
+
+{proxy_schema()}"""
+        try:
+            data = await llm.chat_json(
+                f"""{prompts.PERSONA}
+
+你当前职责：**方案评审主持人**。判断用户对方案是否满意，并识别他亲口点名的技术选择。""",
+                user, temperature=0.2, max_tokens=900,
+            )
+        except LLMError as e:
+            yield {"type": "error", "text": f"评审失败：{e}"}
+            return
+
+        accepted = bool(data.get("accepted"))
+        reply = data.get("reply") or ""
+        overrides = {
+            str(k): str(v) for k, v in (data.get("stack_overrides") or {}).items()
+            if k and v
+        }
+
+        # 用户点名的技术覆盖页面勾选
+        if overrides and bp.get("tech_options"):
+            stack = dict(p.get("stack") or {})
+            changed = []
+            for layer, name in overrides.items():
+                hit = next((x for x in bp["tech_options"] if x.get("layer") == layer), None)
+                if not hit:
+                    continue
+                match = next((o for o in hit.get("options") or []
+                              if name.lower() in o["name"].lower() or o["name"].lower() in name.lower()), None)
+                final = match["name"] if match else name
+                if stack.get(layer) != final:
+                    stack[layer] = final
+                    changed.append(f"{layer}={final}")
+            if changed:
+                self.store.update_project(pid, stack_json=stack)
+                reply = (reply or "") + f"\n（已按你的话更新选型：{'，'.join(changed)}）"
+
+        msg = self.store.add_message(
+            pid, "assistant", "text",
+            {"text": reply, "accepted": accepted, "overrides": overrides}, plain=reply,
+        )
+        yield {"type": "message", "message": msg}
+
+        if accepted:
+            self.store.update_project(pid, stage="aligned")
+            yield self._ev_state(self._project(pid))
+            yield {"type": "note", "text": "方案已对齐。下一步我来出落地包：里程碑、任务拆解、接口和代码骨架。",
+                   "action": "execute"}
+            return
+
+        # 未通过：只重新生成对应部分，不整图重画
+        changes = [c for c in (data.get("changes") or []) if isinstance(c, str)]
+        yield self._ev_state(self._project(pid))
+        yield {"type": "note", "text": "收到修改意见，我按你说的调整方案。"}
+        async for ev in self.stage_blueprint(pid, user_text if not changes else
+                                             user_text + "\n要改的点：" + "；".join(changes)):
+            yield ev
+
+    # ================= 5. 执行 =================
+
+    async def stage_execute(self, pid: str, user_text: str = "") -> AsyncIterator[dict]:
+        p = self._project(pid)
+        prd = {k: v for k, v in (p.get("prd") or {}).items() if not k.startswith("_")}
+        bp = {k: v for k, v in (p.get("blueprint") or {}).items() if not k.startswith("_")}
+        stack = p.get("stack") or {}
+
+        yield self._ev_status("正在拆解里程碑与任务…")
+        ctx = f"""PRD 摘要：
+{prompts.fmt_json({'one_liner': prd.get('one_liner'), 'mvp_features': prd.get('mvp_features'),
+                    'agent_design': prd.get('agent_design'), 'metrics': prd.get('metrics')})}
+
+方案与已确认选型：
+{prompts.fmt_json({'summary': bp.get('summary'), 'nodes': bp.get('nodes'), 'stack': stack})}
+
+用户补充要求：
+{user_text or '（无）'}"""
+        plan: dict = {}
+        try:
+            plan = await llm.chat_json(
+                prompts.EXEC_PLAN_SYSTEM, ctx + "\n\n请输出里程碑与任务拆解。",
+                temperature=0.35, max_tokens=7000,
+            )
+        except LLMError as e:
+            yield {"type": "error", "text": f"任务拆解失败：{e}"}
+
+        yield self._ev_status("正在写接口与代码骨架…")
+        ctx2 = f"""PRD 摘要：{prd.get('one_liner','')}
+已确认技术栈：{prompts.fmt_json(stack)}
+核心功能：{prompts.fmt_json([f.get('name') for f in (prd.get('mvp_features') or [])][:8])}
+任务拆解要点：{prompts.fmt_json([t.get('title') for t in (plan.get('tasks') or [])][:10])}
+
+用户补充要求：
+{user_text or '（无）'}"""
+        code: dict = {}
+        try:
+            code = await llm.chat_json(
+                prompts.EXEC_CODE_SYSTEM, ctx2 + "\n\n请输出接口契约与代码骨架。",
+                temperature=0.3, max_tokens=7000,
+            )
+        except LLMError as e:
+            yield {"type": "error", "text": f"代码骨架生成失败：{e}"}
+
+        if not plan and not code:
+            yield {"type": "error", "text": "落地包生成失败，请重试。"}
+            return
+
+        data = {
+            "milestones": plan.get("milestones") or [],
+            "tasks": plan.get("tasks") or [],
+            "file_tree": plan.get("file_tree") or [],
+            "acceptance": plan.get("acceptance") or [],
+            "api_spec": code.get("api_spec") or [],
+            "code_samples": code.get("code_samples") or [],
+            "handoff": code.get("handoff") or plan.get("handoff") or "",
+        }
+        data = self._sanitize_exec(data)
+        ver = self.store.add_version(pid, "exec", data, note="落地包")
+        self.store.update_project(pid, exec_json=data, stage="done")
+
+        msg = self.store.add_message(
+            pid, "assistant", "exec",
+            {"exec": data, "version": ver},
+            plain=f"落地包 v{ver}：{data.get('handoff','')}",
+        )
+        yield {"type": "message", "message": msg}
+
+        # 落盘成可交付文档
+        try:
+            paths = self._export(pid, p, prd, bp, data)
+            yield {"type": "files", "paths": paths}
+        except Exception as e:  # noqa: BLE001
+            yield {"type": "error", "text": f"导出文件失败（不影响查看）：{e}"}
+
+        yield self._ev_state(self._project(pid))
+        yield {"type": "note", "text": "落地包已生成，右侧「交付文件」可直接打开或下载。", "action": ""}
+
+    # ================= 6. 联网调研（随时可用） =================
+
+    async def stage_research(self, pid: str, user_text: str) -> AsyncIterator[dict]:
+        p = self._project(pid)
+        query = (user_text or "").strip()
+        if not query:
+            prd = p.get("prd") or {}
+            query = f"{prd.get('title') or p['title']} 同类产品 实现方案"
+        yield self._ev_status(f"正在联网检索：{query[:40]}…")
+        bundle = await deep_search([query], settings.SEARCH_TOP_K, read_pages=3)
+        results = bundle.get("results", [])
+        if not results:
+            yield {"type": "error", "text": "这次没检索到结果，换个说法再试一次。"}
+            return
+
+        yield self._ev_status("正在归纳检索结果…")
+        brief = ""
+        try:
+            sys_p = f"""{prompts.PERSONA}
+
+你当前职责：**调研员**。根据检索结果，给用户一份 3-5 句的要点归纳：同行怎么做的、有什么现成方案、有哪些坑。
+必须指明信息来自第几条结果（用 [1][2] 标注）。术语要带括号解释。"""
+            usr = f"""用户想了解：{query}
+
+检索结果：
+{bundle.get('text','')[:4000]}
+
+{proxy_schema_brief()}"""
+            data = await llm.chat_json(sys_p, usr, temperature=0.3, max_tokens=1200)
+            brief = data.get("brief") or ""
+        except LLMError:
+            brief = f"检索到 {len(results)} 条相关结果，可点开核对。"
+
+        msg = self.store.add_message(
+            pid, "assistant", "web",
+            {"queries": bundle.get("queries", []), "results": compact_results(results, 8),
+             "summary": brief or f"检索到 {len(results)} 条相关结果，可点开核对。"},
+            plain=f"联网调研：{query[:60]}",
+        )
+        yield {"type": "message", "message": msg}
+        self.store.append_memory(pid, [f"调研过：{query[:60]}"])
+        yield self._ev_state(self._project(pid))
+
+    # ================= 导出 =================
+
+    @staticmethod
+    def _sanitize_exec(data: dict) -> dict:
+        """规整落地包，去掉空壳条目，避免前端表格错行。"""
+        out: dict = {}
+        out["milestones"] = [
+            {
+                "name": str(m.get("name") or "")[:20],
+                "week": str(m.get("week") or "")[:20],
+                "deliverable": str(m.get("deliverable") or "")[:300],
+            }
+            for m in (data.get("milestones") or []) if isinstance(m, dict) and m.get("name")
+        ][:6]
+        out["tasks"] = [
+            {
+                "title": str(t.get("title") or "")[:60],
+                "owner_role": str(t.get("owner_role") or "研发")[:12],
+                "estimate": t.get("estimate") if isinstance(t.get("estimate"), (int, float)) else 1,
+                "depends": str(t.get("depends") or "")[:60],
+                "desc": str(t.get("desc") or "")[:300],
+            }
+            for t in (data.get("tasks") or []) if isinstance(t, dict) and t.get("title")
+        ][:16]
+        out["file_tree"] = [str(x).strip() for x in (data.get("file_tree") or []) if str(x).strip()][:30]
+        out["api_spec"] = [
+            {
+                "method": str(a.get("method") or "GET").upper()[:8],
+                "path": str(a.get("path") or "")[:80],
+                "req": str(a.get("req") or "")[:200],
+                "resp": str(a.get("resp") or "")[:200],
+            }
+            for a in (data.get("api_spec") or []) if isinstance(a, dict) and a.get("path")
+        ][:10]
+        out["code_samples"] = [
+            {
+                "path": str(c.get("path") or f"sample_{i}.txt")[:80],
+                "lang": str(c.get("lang") or "")[:20],
+                "note": str(c.get("note") or "")[:160],
+                "code": str(c.get("code") or ""),
+            }
+            for i, c in enumerate(data.get("code_samples") or [])
+            if isinstance(c, dict) and str(c.get("code") or "").strip()
+        ][:3]
+        out["acceptance"] = [str(a)[:200] for a in (data.get("acceptance") or []) if a][:12]
+        out["handoff"] = str(data.get("handoff") or "")[:300]
+        return out
+
+    def _export(self, pid: str, p: dict, prd: dict, bp: dict, ex: dict) -> list[dict]:
+        out_dir = settings.WORKSPACE / pid
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        def w(name: str, content: str) -> dict:
+            f = out_dir / name
+            f.write_text(content, encoding="utf-8")
+            return {"name": name, "path": str(f), "bytes": len(content.encode("utf-8"))}
+
+        files = [
+            w("01-PRD.md", render_prd_md(prd)),
+            w("02-方案与选型.md", render_blueprint_md(bp, p.get("stack") or {})),
+            w("03-落地包.md", render_exec_md(ex)),
+        ]
+        tree = "\n".join(f"- `{x}`" for x in (ex.get("file_tree") or []))
+        files.append(w("04-目录结构.md", f"# {prd.get('title','项目')} 目录结构\n\n{tree}\n"))
+        for i, cs in enumerate(ex.get("code_samples") or []):
+            if not isinstance(cs, dict) or not cs.get("code"):
+                continue
+            safe = re.sub(r"[^A-Za-z0-9_.\-/]", "_", str(cs.get("path") or f"sample_{i}.txt"))
+            safe = safe.lstrip("/").replace("..", "_")
+            files.append(w(f"snippet-{i+1}-{safe.split('/')[-1]}", str(cs["code"])))
+        return files
+
+    # ================= 入口 =================
+
+    async def turn(self, pid: str, user_text: str, action: str = "auto") -> AsyncIterator[dict]:
+        p = self._project(pid)
+        stage = p["stage"]
+        user_text = (user_text or "").strip()
+
+        if user_text:
+            self.store.add_message(pid, "user", "text", {"text": user_text}, plain=user_text)
+
+        if action == "gen_prd":
+            async for ev in self.stage_prd(pid, user_text):
+                yield ev
+            return
+        if action == "gen_blueprint":
+            async for ev in self.stage_blueprint(pid, user_text):
+                yield ev
+            return
+        if action == "execute":
+            async for ev in self.stage_execute(pid, user_text):
+                yield ev
+            return
+        if action == "research":
+            async for ev in self.stage_research(pid, user_text):
+                yield ev
+            return
+
+        # auto：按阶段路由
+        if stage == "discovery":
+            async for ev in self.stage_discovery(pid, user_text):
+                yield ev
+        elif stage == "prd":
+            if user_text:
+                async for ev in self.stage_prd(pid, user_text):
+                    yield ev
+            else:
+                async for ev in self.stage_blueprint(pid, ""):
+                    yield ev
+        elif stage == "blueprint":
+            if user_text:
+                async for ev in self.stage_align(pid, user_text):
+                    yield ev
+            else:
+                async for ev in self.stage_blueprint(pid, ""):
+                    yield ev
+        elif stage == "aligned":
+            async for ev in self.stage_execute(pid, user_text):
+                yield ev
+        else:  # done
+            async for ev in self.stage_execute(pid, user_text or "根据我的新要求更新落地包"):
+                yield ev
+
+
+def proxy_schema() -> str:
+    return """
+schema：
+{"accepted": true,
+ "stack_overrides": {"前端": "用户点名的技术名"},
+ "reply": "给用户的回应（若未通过，说清要改哪几处）",
+ "changes": ["要改的点"]}"""
+
+
+def proxy_schema_brief() -> str:
+    return """
+schema：
+{"brief": "3-5 句要点归纳，用 [1][2] 标注来源序号", "key_findings": ["要点1", "要点2"]}"""
+
+
+# --------------------------------------------------------------------------
+# Markdown 渲染
+# --------------------------------------------------------------------------
+
+def render_prd_md(prd: dict) -> str:
+    if not prd:
+        return "# PRD\n\n（空）\n"
+    L: list[str] = []
+    L.append(f"# {prd.get('title','PRD')}")
+    L.append(f"\n> {prd.get('one_liner','')}\n")
+    if prd.get("background"):
+        L.append(f"## 1. 背景\n\n{prd['background']}\n")
+    if prd.get("problem_statement"):
+        L.append(f"## 2. 问题陈述\n\n{prd['problem_statement']}\n")
+    if prd.get("target_users"):
+        L.append("## 3. 目标用户\n\n| 角色 | 痛点 | 场景 |\n| --- | --- | --- |")
+        for u in prd["target_users"]:
+            L.append(f"| {u.get('name','')} | {u.get('pain','')} | {u.get('scenario','')} |")
+        L.append("")
+    if prd.get("goals"):
+        L.append("## 4. 目标\n\n" + "\n".join(f"- {g}" for g in prd["goals"]) + "\n")
+    if prd.get("non_goals"):
+        L.append("## 5. 非目标（本期不做）\n\n" + "\n".join(f"- {g}" for g in prd["non_goals"]) + "\n")
+    if prd.get("mvp_features"):
+        L.append("## 6. MVP 功能\n\n| 优先级 | 功能 | 说明（输入→处理→输出） |\n| --- | --- | --- |")
+        for f in prd["mvp_features"]:
+            L.append(f"| {f.get('priority','')} | {f.get('name','')} | {f.get('desc','')} |")
+        L.append("")
+    if prd.get("workflows"):
+        L.append("## 7. 关键流程\n")
+        for w in prd["workflows"]:
+            L.append(f"### {w.get('name','')}\n")
+            for i, s in enumerate(w.get("steps") or [], 1):
+                L.append(f"{i}. {s}")
+            L.append("")
+    ad = prd.get("agent_design") or {}
+    if ad:
+        L.append("## 8. Agent 设计\n")
+        for label, key in [("输入理解", "input_parsing"), ("记忆", "memory"),
+                           ("失败兜底", "fallback"), ("人工介入", "human_in_the_loop")]:
+            if ad.get(key):
+                L.append(f"**{label}**：{ad[key]}\n")
+        if ad.get("tools"):
+            L.append("**工具**：\n" + "\n".join(f"- {t}" for t in ad["tools"]) + "\n")
+    if prd.get("data_contract"):
+        L.append("## 9. 数据契约\n\n| 实体 | 字段 | 说明 |\n| --- | --- | --- |")
+        for d in prd["data_contract"]:
+            L.append(f"| {d.get('entity','')} | {d.get('fields','')} | {d.get('note','')} |")
+        L.append("")
+    if prd.get("metrics"):
+        L.append("## 10. 成功指标\n\n| 指标 | 目标 | 怎么测 |\n| --- | --- | --- |")
+        for m in prd["metrics"]:
+            L.append(f"| {m.get('name','')} | {m.get('target','')} | {m.get('how','')} |")
+        L.append("")
+    if prd.get("risks"):
+        L.append("## 11. 风险\n\n" + "\n".join(f"- {r}" for r in prd["risks"]) + "\n")
+    if prd.get("open_questions"):
+        L.append("## 12. 待拍板\n\n" + "\n".join(f"- {r}" for r in prd["open_questions"]) + "\n")
+    return "\n".join(L)
+
+
+def render_blueprint_md(bp: dict, stack: dict) -> str:
+    if not bp:
+        return "# 方案\n\n（空）\n"
+    L = [f"# 方案与选型\n", f"> {bp.get('summary','')}\n"]
+    if bp.get("architecture_style"):
+        L.append(f"**架构**：{bp['architecture_style']}\n")
+    if bp.get("nodes"):
+        L.append("## 工作流\n\n| 层 | 节点 | 类型 | 说明 |\n| --- | --- | --- | --- |")
+        for n in bp["nodes"]:
+            L.append(f"| {n.get('lane','')} | {n.get('label','')} | {n.get('type','')} | {n.get('desc','')} |")
+        L.append("")
+    if bp.get("edges"):
+        L.append("## 数据流\n\n" + "\n".join(
+            f"- {e.get('from','')} → {e.get('to','')}：{e.get('label','')}" for e in bp["edges"]) + "\n")
+    if bp.get("tech_options"):
+        L.append("## 技术选型\n")
+        for layer in bp["tech_options"]:
+            L.append(f"### {layer.get('layer','')}（已选：{stack.get(layer.get('layer','')) or layer.get('recommended','')}）\n")
+            for o in layer.get("options") or []:
+                mark = "✅" if o.get("name") == layer.get("recommended") else "▫️"
+                L.append(f"- {mark} **{o.get('name','')}**（贴合度 {o.get('fit','-')}）：{o.get('why','')}；代价：{o.get('tradeoff','')}")
+            L.append("")
+    if bp.get("phases"):
+        L.append("## 分期\n\n| 阶段 | 工期(天) | 交付 |\n| --- | --- | --- |")
+        for ph in bp["phases"]:
+            L.append(f"| {ph.get('name','')} | {ph.get('days','')} | {ph.get('output','')} |")
+        L.append("")
+    if bp.get("risks"):
+        L.append("## 技术风险\n\n" + "\n".join(f"- {r}" for r in bp["risks"]) + "\n")
+    if bp.get("effort"):
+        L.append(f"## 投入\n\n{bp['effort']}\n")
+    web = bp.get("_web") or []
+    if web:
+        L.append("## 参考来源\n\n" + "\n".join(f"- [{w.get('title','')}]({w.get('url','')})" for w in web) + "\n")
+    return "\n".join(L)
+
+
+def render_exec_md(ex: dict) -> str:
+    if not ex:
+        return "# 落地包\n\n（空）\n"
+    L = ["# 落地包\n"]
+    if ex.get("handoff"):
+        L.append(f"> {ex['handoff']}\n")
+    if ex.get("milestones"):
+        L.append("## 里程碑\n\n| 里程碑 | 时间 | 可验收产出 |\n| --- | --- | --- |")
+        for m in ex["milestones"]:
+            L.append(f"| {m.get('name','')} | {m.get('week','')} | {m.get('deliverable','')} |")
+        L.append("")
+    if ex.get("tasks"):
+        L.append("## 任务拆解\n\n| 任务 | 角色 | 人天 | 依赖 |\n| --- | --- | --- | --- |")
+        for t in ex["tasks"]:
+            L.append(f"| {t.get('title','')} | {t.get('owner_role','')} | {t.get('estimate','')} | {t.get('depends','') or '-'} |")
+        L.append("")
+    if ex.get("api_spec"):
+        L.append("## 接口\n\n| 方法 | 路径 | 请求 | 响应 |\n| --- | --- | --- | --- |")
+        for a in ex["api_spec"]:
+            L.append(f"| {a.get('method','')} | `{a.get('path','')}` | {a.get('req','')} | {a.get('resp','')} |")
+        L.append("")
+    if ex.get("file_tree"):
+        L.append("## 目录结构\n\n```\n" + "\n".join(ex["file_tree"]) + "\n```\n")
+    for i, cs in enumerate(ex.get("code_samples") or []):
+        if isinstance(cs, dict) and cs.get("code"):
+            L.append(f"## 代码骨架 {i+1}：`{cs.get('path','')}`\n\n{cs.get('note','')}\n")
+            L.append(f"```{cs.get('lang','')}\n{cs['code']}\n```\n")
+    if ex.get("acceptance"):
+        L.append("## 验收标准\n\n" + "\n".join(f"- [ ] {a}" for a in ex["acceptance"]) + "\n")
+    return "\n".join(L)

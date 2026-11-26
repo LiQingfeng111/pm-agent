@@ -1,0 +1,331 @@
+"""联网检索：多引擎（360 / Bing / DuckDuckGo）抓取 + 正文清洗，带缓存。
+
+引擎选择理由：
+- 360（www.so.com）：中文长尾查询相关度最好，结果里带 data-mdurl 真实链接与摘要。
+- Bing：作为英文/兜底引擎。
+- DuckDuckGo html：最后兜底。
+任一引擎失败或结果过少时自动降级到下一个。
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import re
+import time
+from typing import Any
+from urllib.parse import urlencode, unquote, urlparse, parse_qs
+
+import httpx
+
+from .config import settings
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+_TAG = re.compile(r"<script.*?</script>|<style.*?</style>|<nav.*?</nav>", re.S | re.I)
+_ANY_TAG = re.compile(r"<[^>]+>")
+_WS = re.compile(r"[ \t\r\f\v\u00a0]+")
+_MULTI_NL = re.compile(r"\n\s*\n(\s*\n)+")
+
+_cache: dict[str, tuple[float, list[dict]]] = {}
+_CACHE_TTL = 900
+
+# 由 main.py 注入的 PgStore，用于把检索结果落库并复用
+_store = None
+
+
+def bind_store(store) -> None:
+    """注入 PostgreSQL 存储层；未注入时退化为进程内内存缓存。"""
+    global _store
+    _store = store
+
+
+def _cache_get(q: str, k: int) -> list[dict] | None:
+    if _store is not None:
+        try:
+            hit = _store.get_search_cache(q)
+            if hit:
+                return hit[:k] if k else hit
+        except Exception:  # noqa: BLE001 - 缓存故障不能阻断检索
+            pass
+    hit = _cache.get(q)
+    if hit and time.time() - hit[0] < _CACHE_TTL:
+        return hit[1][:k]
+    return None
+
+
+def _cache_put(q: str, k: int, engine: str, results: list[dict]) -> None:
+    _cache[q] = (time.time(), results)
+    if _store is not None:
+        try:
+            _store.put_search_cache(q, engine, results, ttl_seconds=settings.SEARCH_CACHE_TTL)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ------------------------------------------------------------------ 清洗
+
+def _strip_tags(fragment: str) -> str:
+    return _ANY_TAG.sub("", fragment)
+
+
+def _clean_text(fragment: str) -> str:
+    s = _TAG.sub(" ", fragment)
+    s = _ANY_TAG.sub(" ", s)
+    s = html.unescape(s)
+    s = _WS.sub(" ", s)
+    s = "\n".join(line.strip() for line in s.split("\n") if len(line.strip()) > 1)
+    s = _MULTI_NL.sub("\n", s)
+    return s.strip()
+
+
+def _unescape(fragment: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(_strip_tags(fragment))).strip()
+
+
+# ------------------------------------------------------------------ 各引擎解析
+
+def _parse_360(text: str, top_k: int) -> list[dict]:
+    out: list[dict] = []
+    for block in re.split(r'<li class="res-list', text)[1:]:
+        title_m = re.search(r"<h3[^>]*>\s*<a[^>]*>(.*?)</a>", block, re.S)
+        if not title_m:
+            continue
+        title = _unescape(title_m.group(1))
+        url = ""
+        md = re.search(r'data-mdurl="([^"]+)"', block)
+        if md:
+            url = html.unescape(md.group(1))
+        if not url:
+            href_m = re.search(r'<h3[^>]*>\s*<a[^>]+href="([^"]+)"', block, re.S)
+            if href_m:
+                url = html.unescape(href_m.group(1))
+        if not url.startswith("http") or "so.com/link" in url:
+            continue
+        if "so.com" in urlparse(url).netloc:
+            continue
+        snip = ""
+        sm = re.search(r'class="res-list-summary"[^>]*>(.*?)</span>', block, re.S)
+        if not sm:
+            sm = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+        if sm:
+            snip = _unescape(sm.group(1))
+        if not title:
+            continue
+        out.append({"title": title[:160], "url": url, "snippet": snip[:600]})
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _parse_bing(text: str, top_k: int) -> list[dict]:
+    out: list[dict] = []
+    for block in re.split(r'<li class="b_algo"', text)[1:]:
+        m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        url = html.unescape(m.group(1))
+        if "bing.com" in urlparse(url).netloc:
+            continue
+        title = _unescape(m.group(2))
+        snip = ""
+        sm = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+        if sm:
+            snip = _unescape(sm.group(1))
+        if not title and not snip:
+            continue
+        out.append({"title": title[:160], "url": url, "snippet": snip[:600]})
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _parse_ddg(text: str, top_k: int) -> list[dict]:
+    out: list[dict] = []
+    for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', text, re.S):
+        url = html.unescape(m.group(1))
+        if "uddg=" in url:
+            qs = parse_qs(urlparse(url).query)
+            url = unquote(qs.get("uddg", [url])[0])
+        out.append({"title": _unescape(m.group(2))[:160], "url": url, "snippet": ""})
+        if len(out) >= top_k:
+            break
+    return out
+
+
+# ------------------------------------------------------------------ 引擎调度
+
+async def _engine_360(client: httpx.AsyncClient, q: str, k: int) -> list[dict]:
+    url = "https://www.so.com/s?" + urlencode({"q": q})
+    r = await client.get(url, headers=HEADERS)
+    r.raise_for_status()
+    return _parse_360(r.text, k)
+
+
+async def _engine_bing(client: httpx.AsyncClient, q: str, k: int) -> list[dict]:
+    url = "https://www.bing.com/search?" + urlencode({"q": q, "setlang": "zh-Hans", "count": str(k * 3)})
+    r = await client.get(url, headers=HEADERS)
+    r.raise_for_status()
+    return _parse_bing(r.text, k)
+
+
+async def _engine_ddg(client: httpx.AsyncClient, q: str, k: int) -> list[dict]:
+    url = "https://html.duckduckgo.com/html/?" + urlencode({"q": q})
+    r = await client.get(url, headers=HEADERS)
+    r.raise_for_status()
+    return _parse_ddg(r.text, k)
+
+
+_ENGINES = {"360": _engine_360, "bing": _engine_bing, "ddg": _engine_ddg}
+
+
+def _engine_order() -> list[str]:
+    primary = (settings.SEARCH_ENGINE or "360").lower()
+    order = [primary, "360", "bing", "ddg"]
+    seen, out = set(), []
+    for e in order:
+        if e in _ENGINES and e not in seen:
+            seen.add(e)
+            out.append(e)
+    return out
+
+
+async def search(query: str, top_k: int | None = None) -> list[dict]:
+    """返回 [{title, url, snippet}]；多引擎自动降级，全失败返回 []。
+
+    命中 PostgreSQL 缓存时直接复用（同一关键词不重复抓外部站点）。
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+    k = top_k or settings.SEARCH_TOP_K
+
+    cached = _cache_get(q, k)
+    if cached is not None:
+        return cached
+
+    results: list[dict] = []
+    engine_used = ""
+    try:
+        async with httpx.AsyncClient(
+            timeout=settings.SEARCH_TIMEOUT, follow_redirects=True, trust_env=False
+        ) as client:
+            for name in _engine_order():
+                try:
+                    got = await _ENGINES[name](client, q, k)
+                except Exception:  # noqa: BLE001
+                    continue
+                if got:
+                    results = got
+                    engine_used = name
+                    break
+    except Exception:  # noqa: BLE001
+        results = []
+
+    # 只缓存成功结果，避免把一次网络故障固化成空结果
+    if results:
+        _cache_put(q, k, engine_used, results)
+    return results
+
+
+async def page_text(url: str, limit: int = 1600) -> str:
+    if not url.startswith("http"):
+        return ""
+    try:
+        async with httpx.AsyncClient(
+            timeout=settings.SEARCH_TIMEOUT, follow_redirects=True, trust_env=False
+        ) as client:
+            r = await client.get(url, headers=HEADERS)
+            if r.status_code != 200 or "html" not in r.headers.get("content-type", ""):
+                return ""
+            return _clean_text(r.text)[:limit]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def compact_results(results: list[dict], limit: int = 8) -> list[dict]:
+    """给前端用的精简结果：只留标题、链接、摘要、来源。"""
+    out = []
+    for r in results[:limit]:
+        out.append({
+            "title": (r.get("title") or r.get("url") or "")[:140],
+            "url": r.get("url", ""),
+            "snippet": (r.get("snippet") or "")[:260],
+            "source": r.get("source", "web"),
+        })
+    return out
+
+
+async def deep_search(queries: list[str], top_k: int | None = None, read_pages: int = 2) -> dict:
+    """并行多查询 + 抓取前若干页正文，返回结构化结果与格式化文本。
+
+    GitHub 单独走官方 API：中文查询在搜索引擎上几乎不返回 GitHub，
+    而技术选型恰恰最需要看真实仓库（star / 更新时间 / README）。
+    """
+    queries = [q for q in dict.fromkeys(queries) if (q or "").strip()][:4]
+    if not queries:
+        return {"queries": [], "results": [], "text": ""}
+
+    from . import github
+
+    # 普通搜索 + GitHub 并行
+    batches, gh_batches = await asyncio.gather(
+        asyncio.gather(*(search(q, top_k) for q in queries)),
+        asyncio.gather(*(github.search_repos(q, 3) for q in queries[:2])),
+    )
+
+    merged: list[dict] = []
+    seen: set[str] = set()
+
+    # GitHub 结果排前面：对技术选型参考价值更高
+    for q, items in zip(queries[:2], gh_batches):
+        for it in items:
+            u = it.get("url", "")
+            if u and u not in seen:
+                seen.add(u)
+                merged.append({**it, "query": q})
+
+    for q, items in zip(queries, batches):
+        for it in items:
+            u = it.get("url", "")
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            merged.append({**it, "query": q})
+
+    picked = merged[: max(1, read_pages)]
+    pages = await asyncio.gather(*(page_text(it["url"]) for it in picked))
+    for it, body in zip(picked, pages):
+        if body:
+            it["page"] = body
+
+    lines: list[str] = []
+    for i, it in enumerate(merged, 1):
+        tag = "GitHub" if it.get("source") == "github" else "网页"
+        lines.append(f"[{i}][{tag}] {it['title']}\n    {it['url']}\n    {it.get('snippet','')}")
+        if it.get("page"):
+            lines.append(f"    正文摘录：{it['page'][:600]}")
+    return {"queries": queries, "results": merged, "text": "\n".join(lines)}
+
+
+async def health() -> dict[str, Any]:
+    try:
+        items = await search("AI Agent 技术选型", top_k=2)
+        cache_info = {}
+        if _store is not None:
+            try:
+                cache_info = _store.cache_stats()
+            except Exception:  # noqa: BLE001
+                cache_info = {}
+        return {"ok": bool(items), "engine": settings.SEARCH_ENGINE, "count": len(items),
+                "sample": (items[0]["title"][:50] if items else ""),
+                "cache": cache_info}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "engine": settings.SEARCH_ENGINE, "error": str(e)[:200]}

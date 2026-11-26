@@ -22,6 +22,19 @@ def _s(key: str, default: str = "") -> str:
     return v.strip() if v and v.strip() else default
 
 
+def _s_allow_empty(key: str, default: str = "") -> str:
+    """区分「没设置」和「显式设为空」。
+
+    _s() 会把空字符串当成未设置而回落到默认值，
+    但 PM_EMBED_MODEL= 这种写法是用户主动要关闭功能，
+    必须尊重，不能偷偷用默认值覆盖。
+    """
+    v = os.getenv(key)
+    if v is None:
+        return default
+    return v.strip()
+
+
 def _f(key: str, default: float) -> float:
     try:
         return float(_s(key, str(default)))
@@ -38,9 +51,11 @@ def _i(key: str, default: int) -> int:
 
 class Settings:
     # ---- LLM ----
-    LLM_BASE_URL: str = _s("PM_LLM_BASE_URL", "http://127.0.0.1:18326/v1").rstrip("/")
+    # 默认值只是占位，真实配置必须来自 .env / 环境变量。
+    # 这里刻意不放作者本机的网关地址，避免别人 clone 后误以为能直接跑。
+    LLM_BASE_URL: str = _s("PM_LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
     LLM_API_KEY: str = _s("PM_LLM_API_KEY", "") or _s("OPENAI_API_KEY", "")
-    LLM_MODEL: str = _s("PM_LLM_MODEL", "lobsterai/deepseek-flash")
+    LLM_MODEL: str = _s("PM_LLM_MODEL", "deepseek-chat")
     LLM_FALLBACK_MODEL: str = _s("PM_LLM_FALLBACK_MODEL", "")
     LLM_TEMPERATURE: float = _f("PM_LLM_TEMPERATURE", 0.4)
     LLM_TIMEOUT: float = _f("PM_LLM_TIMEOUT", 180.0)
@@ -72,7 +87,7 @@ class Settings:
     PG_PORT: int = _i("PM_PG_PORT", 5433)
     PG_DB: str = _s("PM_PG_DB", "pmagent")
     PG_USER: str = _s("PM_PG_USER", "postgres")
-    PG_PASSWORD: str = _s("PM_PG_PASSWORD", "pmagent_dev")
+    PG_PASSWORD: str = _s("PM_PG_PASSWORD", "postgres")
     PG_POOL_MIN: int = _i("PM_PG_POOL_MIN", 1)
     PG_POOL_MAX: int = _i("PM_PG_POOL_MAX", 8)
 
@@ -90,13 +105,22 @@ class Settings:
 
     # ---- 向量化（pgvector 的向量来源）----
     # 网关没有 /v1/embeddings，所以向量在本地算。
-    # 默认模型必须与 store_pg.VECTOR_DIM 一致（bge-m3 = 1024 维）；
-    # 桌面版不带 .env，靠的就是这几个默认值，改错会导致维度不匹配。
-    EMBED_MODEL: str = _s("PM_EMBED_MODEL", r"E:\models\bge-m3")
+    # 默认模型必须与 store_pg.VECTOR_DIM 一致（bge-m3 = 1024 维）。
+    #
+    # 留空（PM_EMBED_MODEL=）表示关闭语义检索，程序自动退回关键词模式，
+    # 核心流程不受影响 —— 这也是不想装 torch 的用户省 6.5GB 的方式。
+    # 注意用 _s_allow_empty：显式留空必须生效，不能被默认值覆盖。
+    # 默认用相对路径 ./models/bge-m3，避免写死某个人的绝对路径。
+    EMBED_MODEL: str = _s_allow_empty("PM_EMBED_MODEL", str(ROOT / "models" / "bge-m3"))
     EMBED_DEVICE: str = _s("PM_EMBED_DEVICE", "cpu")
     EMBED_HF_ENDPOINT: str = _s("PM_EMBED_HF_ENDPOINT", "https://hf-mirror.com")
     # 余弦相似度阈值：低于它不认为是同一意思
     EMBED_MIN_SCORE: float = _f("PM_EMBED_MIN_SCORE", 0.50)
+
+    @property
+    def EMBED_ENABLED(self) -> bool:
+        """是否启用语义检索。模型路径留空即关闭。"""
+        return bool(self.EMBED_MODEL.strip())
 
     # ---- Search ----
     # 中文查询用 360 相关度明显优于 bing，桌面版无 .env 时靠这个默认值

@@ -41,6 +41,10 @@ def _load():
     """按需加载（首次含下载，之后常驻内存）。"""
     global _tok, _mdl, _dim, _failed_for
 
+    # 配置里留空 = 用户主动关闭语义检索，不应尝试加载模型
+    if not settings.EMBED_ENABLED:
+        return None, None
+
     name = settings.EMBED_MODEL
     if _mdl is not None and _failed_for != name:
         return _tok, _mdl
@@ -157,6 +161,13 @@ def cache_key(text: str) -> str:
 
 
 def status() -> dict:
+    if not settings.EMBED_ENABLED:
+        return {
+            "ok": False,
+            "model": "",
+            "disabled": True,
+            "error": "语义检索已关闭（PM_EMBED_MODEL 留空），当前使用关键词检索",
+        }
     ok = available()
     if not ok:
         return {

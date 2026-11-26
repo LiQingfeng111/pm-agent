@@ -77,18 +77,21 @@ function loadConfig() {
   const userDir = app.getPath('userData');
   const cfgPath = path.join(userDir, 'config.json');
 
+  // 默认配置只是占位，必须由用户填真实值。
+  // 这里刻意不放作者的网关地址/密钥，避免误以为 clone 下来能直接跑。
   const defaults = {
-    PM_LLM_BASE_URL: 'http://127.0.0.1:18326/v1',
+    PM_LLM_BASE_URL: 'https://api.deepseek.com/v1',
     PM_LLM_API_KEY: '',
-    PM_LLM_MODEL: 'trae/deepseek-v4.1-flash',
-    PM_LLM_FALLBACK_MODEL: 'trae/DeepSeek-V4-Flash',
+    PM_LLM_MODEL: 'deepseek-chat',
+    PM_LLM_FALLBACK_MODEL: '',
     PM_PG_HOST: '127.0.0.1',
     PM_PG_PORT: '5433',
     PM_PG_DB: 'pmagent',
     PM_PG_USER: 'postgres',
-    PM_PG_PASSWORD: 'pmagent_dev',
+    PM_PG_PASSWORD: 'postgres',
     PM_SEARCH_ENGINE: '360',
-    PM_EMBED_MODEL: 'E:\\models\\bge-m3',
+    // 留空 = 关闭语义检索（省 6.5GB 依赖）；填路径则启用
+    PM_EMBED_MODEL: '',
     PM_EMBED_DEVICE: 'cpu',
   };
 

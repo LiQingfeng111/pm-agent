@@ -266,8 +266,14 @@ def compact_results(results: list[dict], limit: int = 8) -> list[dict]:
 async def deep_search(queries: list[str], top_k: int | None = None, read_pages: int = 2) -> dict:
     """并行多查询 + 抓取前若干页正文，返回结构化结果与格式化文本。
 
+    检索策略（按优先级）：
+    1. **向量检索**：若 PG 里有历史抓取结果，先用语义找相似资料，
+       命中的直接复用，不再重复抓外部站点（省时间、省额度）
+    2. **外部检索**：命中不足时才去 360/Bing/GitHub 抓新的
+    3. **落库**：新抓到的结果写入 search_hits，供下次语义复用
+
     GitHub 单独走官方 API：中文查询在搜索引擎上几乎不返回 GitHub，
-    而技术选型恰恰最需要看真实仓库（star / 更新时间 / README）。
+    而技术选型恰恰最需要看真实仓库。
     """
     queries = [q for q in dict.fromkeys(queries) if (q or "").strip()][:4]
     if not queries:
@@ -275,44 +281,91 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
 
     from . import github
 
-    # 普通搜索 + GitHub 并行
-    batches, gh_batches = await asyncio.gather(
-        asyncio.gather(*(search(q, top_k) for q in queries)),
-        asyncio.gather(*(github.search_repos(q, 3) for q in queries[:2])),
-    )
-
     merged: list[dict] = []
     seen: set[str] = set()
+    reused_count = 0
 
-    # GitHub 结果排前面：对技术选型参考价值更高
-    for q, items in zip(queries[:2], gh_batches):
-        for it in items:
-            u = it.get("url", "")
-            if u and u not in seen:
+    # ---------- 第一优先：向量检索历史资料 ----------
+    if _store is not None and _store.vector_enabled:
+        try:
+            from . import embed as _embed
+
+            if _embed.available():
+                for q in queries:
+                    vecs = await _embed.embed([q])
+                    if not vecs:
+                        continue
+                    # 也从向量里找
+                    hits = _store.search_hits_semantic(
+                        _embed_model_label(), vecs[0], limit=4, min_score=0.45
+                    )
+                    for h in hits:
+                        u = h.get("url", "")
+                        if u and u not in seen:
+                            seen.add(u)
+                            merged.append({
+                                "title": h.get("title") or "",
+                                "url": u,
+                                "snippet": h.get("snippet") or "",
+                                "source": "vector",
+                                "score": h.get("score"),
+                                "query": q,
+                            })
+                            reused_count += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"[search] 向量检索失败，转外部抓取：{type(e).__name__}: {e}")
+
+    # ---------- 第二优先：外部抓取（补齐） ----------
+    need_more = len(merged) < max(3, (top_k or settings.SEARCH_TOP_K))
+    if need_more:
+        batches, gh_batches = await asyncio.gather(
+            asyncio.gather(*(search(q, top_k) for q in queries)),
+            asyncio.gather(*(github.search_repos(q, 3) for q in queries[:2])),
+        )
+
+        for q, items in zip(queries[:2], gh_batches):
+            for it in items:
+                u = it.get("url", "")
+                if u and u not in seen:
+                    seen.add(u)
+                    merged.append({**it, "query": q})
+
+        for q, items in zip(queries, batches):
+            for it in items:
+                u = it.get("url", "")
+                if not u or u in seen:
+                    continue
                 seen.add(u)
                 merged.append({**it, "query": q})
-
-    for q, items in zip(queries, batches):
-        for it in items:
-            u = it.get("url", "")
-            if not u or u in seen:
-                continue
-            seen.add(u)
-            merged.append({**it, "query": q})
 
     picked = merged[: max(1, read_pages)]
     pages = await asyncio.gather(*(page_text(it["url"]) for it in picked))
     for it, body in zip(picked, pages):
-        if body:
-            it["page"] = body
+        if body and not it.get("snippet"):
+            it["snippet"] = body[:300]
 
     lines: list[str] = []
     for i, it in enumerate(merged, 1):
-        tag = "GitHub" if it.get("source") == "github" else "网页"
-        lines.append(f"[{i}][{tag}] {it['title']}\n    {it['url']}\n    {it.get('snippet','')}")
+        src = it.get("source") or "网页"
+        tag = "GitHub" if src == "github" else ("向量复用" if src == "vector" else "网页")
+        score = f" 相似度{it['score']:.2f}" if it.get("score") else ""
+        lines.append(f"[{i}][{tag}{score}] {it['title']}\n    {it['url']}\n    {it.get('snippet','')}")
         if it.get("page"):
             lines.append(f"    正文摘录：{it['page'][:600]}")
-    return {"queries": queries, "results": merged, "text": "\n".join(lines)}
+
+    return {
+        "queries": queries,
+        "results": merged,
+        "text": "\n".join(lines),
+        "reused": reused_count,
+    }
+
+
+def _embed_model_label() -> str:
+    """向量表里记录的模型标识，与 embed 模块保持一致。"""
+    from .config import settings
+
+    return settings.EMBED_MODEL
 
 
 async def health() -> dict[str, Any]:

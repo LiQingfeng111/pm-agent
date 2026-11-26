@@ -151,3 +151,60 @@ class VectorService:
         vecs = await embed.embed([text])
         if vecs:
             self.store.upsert_project_vector(project_id, "core", self.model, text, vecs[0])
+
+    # ---------------- 语义匹配（给自检用） ----------------
+
+    async def match_many(
+        self, queries: list[str], candidates: list[str], threshold: float = 0.60
+    ) -> dict[str, list[dict]]:
+        """批量语义匹配：每个 query 在 candidates 里找语义相近的项。
+
+        用途：替代 verify.py 里的字符串包含匹配。
+        「术语表管理」和「POST /api/glossaries」字符串对不上，
+        但语义上是一回事 —— 这个只有向量能判断。
+
+        返回 {query: [{"text": candidate, "score": 0.82, "index": 3}, ...]}
+        """
+        if not self.ready():
+            return {}
+        qs = [q for q in dict.fromkeys(queries) if q and q.strip()]
+        cs = [c for c in candidates if c and c.strip()]
+        if not qs or not cs:
+            return {}
+
+        # 一次编码全部（query + candidate），减少调用次数
+        all_texts = qs + cs
+        vecs = await embed.embed(all_texts)
+        if not vecs or len(vecs) != len(all_texts):
+            return {}
+
+        q_vecs = vecs[: len(qs)]
+        c_vecs = vecs[len(qs):]
+
+        out: dict[str, list[dict]] = {}
+        for q, qv in zip(qs, q_vecs):
+            scored = []
+            for i, (c, cv) in enumerate(zip(cs, c_vecs)):
+                # 都已归一化，点积即余弦相似度
+                score = sum(a * b for a, b in zip(qv, cv))
+                if score >= threshold:
+                    scored.append({"text": c, "score": round(score, 4), "index": i})
+            scored.sort(key=lambda x: -x["score"])
+            out[q] = scored[:3]
+        return out
+
+    async def is_semantically_covered(
+        self, feature: str, api_texts: list[str], threshold: float = 0.5
+    ) -> tuple[bool, float]:
+        """判断某个功能在接口集合里是否语义上被覆盖。
+
+        返回 (是否覆盖, 最高相似度)。
+        """
+        if not self.ready() or not api_texts:
+            return False, 0.0
+        m = await self.match_many([feature], api_texts, threshold=0.0)
+        hits = m.get(feature) or []
+        if not hits:
+            return False, 0.0
+        best = hits[0]["score"]
+        return best >= threshold, best

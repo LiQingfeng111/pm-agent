@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any, AsyncIterator
 
-from . import prompts
+from . import context, prompts, review, verify
 from .config import STAGE_LABELS, settings
 from .llm import LLMError, llm
 from .search import compact_results, deep_search
@@ -184,23 +184,45 @@ class Engine:
         p = self._project(pid)
         slots = (p.get("prd") or {}).get("_slots") or {}
         prev = {k: v for k, v in (p.get("prd") or {}).items() if not k.startswith("_")}
+        history = context.history_block(self.store.list_messages(pid, limit=40))
 
         yield self._ev_status("正在起草 PRD（需求文档）…")
-        user = f"""产品原始想法：{p['idea']}
 
-需求澄清结论：
-{prompts.fmt_json(slots)}
+        # PRD 阶段也做一次检索：让指标有行业依据，而不是凭空编数字。
+        # 只查基准类信息，不做产品调研（那是方案阶段的事）。
+        benchmark_text = ""
+        try:
+            yield self._ev_status("正在查行业基准…")
+            title = (slots.get("problem") or p["idea"])[:40]
+            bq = [
+                f"{title} 行业指标 基准",
+                f"{title} 效率 准确率 业界水平",
+            ]
+            bundle = await deep_search(bq, settings.SEARCH_TOP_K, read_pages=1)
+            benchmark_text = bundle.get("text", "")[:3000]
+        except Exception as e:  # noqa: BLE001
+            print(f"[engine] PRD 基准检索失败（不影响生成）：{e}")
 
-长期记忆（用户偏好与硬约束）：
-{chr(10).join(p.get('memory') or []) or '（暂无）'}
+        user = context.fit("prd", {
+            "产品原始想法": p["idea"],
+            "需求澄清结论": prompts.fmt_json(slots),
+            "用户历史要求（含明确排除项，必须体现在 non_goals）": history or "（无）",
+            "长期记忆（用户偏好与硬约束）": (
+                chr(10).join(p.get("memory") or []) or "（暂无）"
+            ),
+            "行业基准参考（用于校准指标，可忽略不相关内容）":
+                benchmark_text or "（未检索到，指标需标注为待确认）",
+            "上一版 PRD（如为空则是首版）": prompts.fmt_json(prev) if prev else "（首版）",
+            "本轮补充或修改意见": user_text or "（无，按澄清结论直接成稿）",
+        }) + """
 
-上一版 PRD（如为空则是首版）：
-{prompts.fmt_json(prev) if prev else '（首版）'}
+请输出完整 PRD。若是迭代，务必落实用户的修改意见，未被要求改动的部分保持不变。
 
-用户本轮补充或修改意见：
-{user_text or '（无，按澄清结论直接成稿）'}
-
-请输出完整 PRD。若是迭代，务必落实用户的修改意见，未被要求改动的部分保持不变。"""
+特别注意：
+- 用户历史里提到「不做/不要/排除」的内容，必须写进 non_goals
+- 用户说过的具体数字（数量、比例、时长）必须原样使用，不要改写或估算
+- 你自己补充的基线数字，在 target 字段末尾注明「（建议值，待确认）」
+- 参考了行业基准的数字，在 how 字段里说明依据来源"""
         try:
             data = await llm.chat_json(prompts.PRD_SYSTEM, user, temperature=0.35, max_tokens=5000)
         except LLMError as e:
@@ -237,6 +259,8 @@ class Engine:
             yield {"type": "error", "text": "还没有 PRD，先出 PRD 再设计方案。"}
             return
         prev = {k: v for k, v in (p.get("blueprint") or {}).items() if not k.startswith("_")}
+        # 历史贯穿：方案阶段也要知道用户之前明确要求/排除过什么
+        history = context.history_block(self.store.list_messages(pid, limit=40))
 
         # --- 联网调研 ---
         yield self._ev_status("正在联网检索同类产品与技术选型…")
@@ -289,17 +313,20 @@ class Engine:
             yield {"type": "message", "message": msg}
 
         yield self._ev_status("正在画工作流图…")
-        ctx = f"""PRD：
-{prompts.fmt_json(prd)}
-
-联网检索到的同行做法与技术现状（可作为参考，若与本项目不符可忽略）：
-{web_text or '（检索无结果，按你的经验判断）'}
-
-用户对此方案的要求或修改意见：
-{user_text or '（无）'}
-
-上一版工作流（如为空则是首版）：
-{prompts.fmt_json({'summary': prev.get('summary'), 'nodes': prev.get('nodes'), 'edges': prev.get('edges')}) if prev.get('nodes') else '（首版）'}"""
+        ctx = context.fit("blueprint", {
+            "PRD（方案必须支撑全部 P0 功能）": prompts.fmt_json(context.prd_for_blueprint(prd)),
+            "用户历史要求（含明确排除项，方案里不要出现）": history or "（无）",
+            "联网检索到的同行做法与技术现状（仅作参考，与本项目不符可忽略）":
+                web_text or "（检索无结果，按你的经验判断）",
+            "用户对此方案的要求或修改意见": user_text or "（无）",
+            "上一版工作流（如为空则是首版）": (
+                prompts.fmt_json({
+                    "summary": prev.get("summary"),
+                    "nodes": prev.get("nodes"),
+                    "edges": prev.get("edges"),
+                }) if prev.get("nodes") else "（首版）"
+            ),
+        })
 
         graph: dict = {}
         try:
@@ -311,20 +338,23 @@ class Engine:
             yield {"type": "error", "text": f"工作流生成失败：{e}"}
 
         yield self._ev_status("正在比对技术选型…")
-        ctx2 = f"""PRD：
-{prompts.fmt_json(prd)}
-
-工作流摘要：{graph.get('summary') or prev.get('summary') or ''}
-架构风格：{graph.get('architecture_style') or prev.get('architecture_style') or ''}
-
-联网检索到的技术现状：
-{web_text or '（无）'}
-
-用户对此方案的要求或修改意见：
-{user_text or '（无）'}
-
-上一版选型（如为空则是首版）：
-{prompts.fmt_json(prev.get('tech_options')) if prev.get('tech_options') else '（首版）'}"""
+        ctx2 = context.fit("blueprint", {
+            "PRD 摘要": prompts.fmt_json({
+                "one_liner": prd.get("one_liner"),
+                "mvp_features": prd.get("mvp_features"),
+                "data_contract": prd.get("data_contract"),
+                "non_goals": prd.get("non_goals"),
+            }),
+            "工作流摘要": graph.get("summary") or prev.get("summary") or "",
+            "架构风格": graph.get("architecture_style") or prev.get("architecture_style") or "",
+            "用户历史要求": history or "（无）",
+            "联网检索到的技术现状": web_text or "（无）",
+            "用户对此方案的要求或修改意见": user_text or "（无）",
+            "上一版选型（如为空则是首版）": (
+                prompts.fmt_json(prev.get("tech_options"))
+                if prev.get("tech_options") else "（首版）"
+            ),
+        })
         stack_part: dict = {}
         try:
             stack_part = await llm.chat_json(
@@ -502,6 +532,9 @@ class Engine:
 当前用户已确认的选型（页面勾选的）：
 {prompts.fmt_json(p.get('stack') or {})}
 
+用户此前提出的硬性要求（用于判断方案是否已满足）：
+{context.history_block(self.store.list_messages(pid, limit=40)) or '（无）'}
+
 用户说的话：
 {user_text}
 
@@ -576,17 +609,27 @@ class Engine:
         prd = {k: v for k, v in (p.get("prd") or {}).items() if not k.startswith("_")}
         bp = {k: v for k, v in (p.get("blueprint") or {}).items() if not k.startswith("_")}
         stack = p.get("stack") or {}
+        history = context.history_block(self.store.list_messages(pid, limit=40))
 
         yield self._ev_status("正在拆解里程碑与任务…")
-        ctx = f"""PRD 摘要：
-{prompts.fmt_json({'one_liner': prd.get('one_liner'), 'mvp_features': prd.get('mvp_features'),
-                    'agent_design': prd.get('agent_design'), 'metrics': prd.get('metrics')})}
 
-方案与已确认选型：
-{prompts.fmt_json({'summary': bp.get('summary'), 'nodes': bp.get('nodes'), 'stack': stack})}
+        # 关键修复：以前只传 one_liner/mvp_features/agent_design/metrics，
+        # 漏了 data_contract、non_goals、workflows，导致接口和实体对不上。
+        prd_view = context.prd_for_exec(prd)
+        bp_view = context.blueprint_for_exec(bp, stack)
 
-用户补充要求：
-{user_text or '（无）'}"""
+        ctx = context.fit("exec", {
+            "产品定位": prd_view.get("one_liner") or "",
+            "明确不做（非目标）": prompts.fmt_json(prd_view.get("non_goals") or []),
+            "数据契约（接口字段必须与此一致）": prompts.fmt_json(prd_view.get("data_contract") or []),
+            "端到端流程（任务要覆盖全部流程）": prompts.fmt_json(prd_view.get("workflows") or []),
+            "功能清单": prompts.fmt_json(prd_view.get("mvp_features") or []),
+            "成功指标": prompts.fmt_json(prd_view.get("metrics") or []),
+            "架构与选型": prompts.fmt_json(bp_view),
+            "用户历史要求（含明确排除项）": history or "（无）",
+            "本轮补充": user_text or "（无）",
+        })
+
         plan: dict = {}
         try:
             plan = await llm.chat_json(
@@ -597,13 +640,23 @@ class Engine:
             yield {"type": "error", "text": f"任务拆解失败：{e}"}
 
         yield self._ev_status("正在写接口与代码骨架…")
-        ctx2 = f"""PRD 摘要：{prd.get('one_liner','')}
-已确认技术栈：{prompts.fmt_json(stack)}
-核心功能：{prompts.fmt_json([f.get('name') for f in (prd.get('mvp_features') or [])][:8])}
-任务拆解要点：{prompts.fmt_json([t.get('title') for t in (plan.get('tasks') or [])][:10])}
 
-用户补充要求：
-{user_text or '（无）'}"""
+        # 接口阶段把任务列表也带上，保证接口能覆盖任务里提到的能力
+        ctx2 = context.fit("exec", {
+            "产品定位": prd_view.get("one_liner") or "",
+            "数据契约（实体与字段，接口必须完全对应）": prompts.fmt_json(prd_view.get("data_contract") or []),
+            "明确不做（非目标，不要生成对应接口）": prompts.fmt_json(prd_view.get("non_goals") or []),
+            "端到端流程": prompts.fmt_json(prd_view.get("workflows") or []),
+            "功能清单": prompts.fmt_json(prd_view.get("mvp_features") or []),
+            "已拆解的任务（接口要能支撑每条任务）": prompts.fmt_json(
+                [{"title": t.get("title"), "desc": (t.get("desc") or "")[:80]}
+                 for t in (plan.get("tasks") or [])][:14]
+            ),
+            "技术栈": prompts.fmt_json(stack),
+            "用户历史要求": history or "（无）",
+            "本轮补充": user_text or "（无）",
+        })
+
         code: dict = {}
         try:
             code = await llm.chat_json(
@@ -627,12 +680,83 @@ class Engine:
             "handoff": code.get("handoff") or plan.get("handoff") or "",
         }
         data = self._sanitize_exec(data)
+
+        # ---- 交付前自检 ----
+        # 用确定性规则检查硬伤，不依赖模型判断。
+        # 检查结果随落地包一起返回，用户能直接看到哪里对不上。
+        yield self._ev_status("正在检查一致性…")
+        report = None
+        try:
+            report = await verify.verify_async(prd, data, self.vectors)
+        except Exception as e:  # noqa: BLE001
+            print(f"[engine] 自检失败：{e}")
+
+        if report and not report.ok():
+            # 有阻塞项：先尝试带问题重生成一次
+            errs = report.errors
+            yield {
+                "type": "status",
+                "text": f"发现 {len(errs)} 处阻塞问题，正在自动修正…",
+            }
+            fix_ctx = context.fit("exec", {
+                "数据契约（实体与字段）": prompts.fmt_json(
+                    [c for c in (prd.get("data_contract") or [])]
+                ),
+                "功能清单": prompts.fmt_json(prd.get("mvp_features") or []),
+                "上一版任务": prompts.fmt_json(
+                    [{"title": t.get("title"), "desc": (t.get("desc") or "")[:100]}
+                     for t in (data.get("tasks") or [])]
+                ),
+                "上一版接口": prompts.fmt_json(data.get("api_spec") or []),
+                "自检发现的问题（必须全部解决）": prompts.fmt_json(
+                    [{"位置": i.where, "问题": i.detail, "建议": i.fix_hint}
+                     for i in errs]
+                ),
+            })
+            try:
+                patched = await llm.chat_json(
+                    prompts.EXEC_FIX_SYSTEM,
+                    fix_ctx + "\n\n请输出修正后的完整落地包。",
+                    temperature=0.3, max_tokens=7000,
+                )
+                if patched and (patched.get("tasks") or patched.get("api_spec")):
+                    merged = dict(data)
+                    for k in ("milestones", "tasks", "file_tree", "acceptance",
+                              "api_spec", "code_samples", "handoff"):
+                        if patched.get(k):
+                            merged[k] = patched[k]
+                    data = self._sanitize_exec(merged)
+                    # 重新检查
+                    report = await verify.verify_async(prd, data, self.vectors)
+                    yield {
+                        "type": "status",
+                        "text": f"修正完成，剩余 {len(report.errors)} 处阻塞",
+                    }
+            except LLMError as e:
+                yield {"type": "error", "text": f"自动修正失败（保留原结果）：{e}"}
+
+        # 把自检结果写进落地包，供前端展示与落盘
+        if report:
+            data["_verify"] = report.to_dict()
+
+        # ---- 交叉评审 ----
+        # 规则查硬伤，评审查软伤（指标冲突、架构不匹配等）。
+        # 评审不作为阻塞项，只做提示 —— 模型判断有不确定性。
+        yield self._ev_status("正在进行交叉评审…")
+        try:
+            raw = await review.review(prd, {**data, "_stack": stack})
+            summary = review.summarize(raw)
+            if summary.get("ok"):
+                data["_review"] = summary
+        except Exception as e:  # noqa: BLE001
+            print(f"[engine] 交叉评审失败：{e}")
+
         ver = self.store.add_version(pid, "exec", data, note="落地包")
         self.store.update_project(pid, exec_json=data, stage="done")
 
         msg = self.store.add_message(
             pid, "assistant", "exec",
-            {"exec": data, "version": ver},
+            {"exec": data, "version": ver, "verify": data.get("_verify")},
             plain=f"落地包 v{ver}：{data.get('handoff','')}",
         )
         yield {"type": "message", "message": msg}
@@ -704,15 +828,48 @@ class Engine:
             }
             for m in (data.get("milestones") or []) if isinstance(m, dict) and m.get("name")
         ][:6]
+        # 注意：title 和 depends 必须用同一个截断长度。
+        # 之前 title 截 60 而 depends 也截 60，但 depends 引用的原始标题
+        # 可能超过 60 字，截断后两边字符串不同，依赖校验就会误报"任务不存在"。
+        # 现在统一按 title 的最终值来重写 depends。
+        raw_tasks = [t for t in (data.get("tasks") or [])
+                     if isinstance(t, dict) and t.get("title")]
+        # 先建立 原始标题 → 截断后标题 的映射
+        title_map: dict[str, str] = {}
+        for t in raw_tasks:
+            full = str(t.get("title") or "").strip()
+            short = full[:60]
+            title_map[full] = short
+            # 也登记去掉尾部括号说明的形式，提高匹配率
+            base = full.split("（")[0].strip()
+            if base:
+                title_map.setdefault(base, short)
+
+        def resolve_dep(dep: str) -> str:
+            """把依赖名解析成实际存在于任务列表里的标题。"""
+            d = (dep or "").strip()
+            if not d or d in ("无", "-", "none", "None", "—"):
+                return ""
+            if d in title_map:
+                return title_map[d]
+            # 前缀匹配：依赖写的是标题的前半段
+            for full, short in title_map.items():
+                if full.startswith(d) or d.startswith(full):
+                    return short
+            for short in title_map.values():
+                if short.startswith(d[:20]) or d.startswith(short[:20]):
+                    return short
+            return ""  # 找不到就清空，避免误报
+
         out["tasks"] = [
             {
                 "title": str(t.get("title") or "")[:60],
                 "owner_role": str(t.get("owner_role") or "研发")[:12],
                 "estimate": t.get("estimate") if isinstance(t.get("estimate"), (int, float)) else 1,
-                "depends": str(t.get("depends") or "")[:60],
+                "depends": resolve_dep(str(t.get("depends") or "")),
                 "desc": str(t.get("desc") or "")[:300],
             }
-            for t in (data.get("tasks") or []) if isinstance(t, dict) and t.get("title")
+            for t in raw_tasks
         ][:16]
         out["file_tree"] = [str(x).strip() for x in (data.get("file_tree") or []) if str(x).strip()][:30]
         out["api_spec"] = [
@@ -736,6 +893,11 @@ class Engine:
         ][:3]
         out["acceptance"] = [str(a)[:200] for a in (data.get("acceptance") or []) if a][:12]
         out["handoff"] = str(data.get("handoff") or "")[:300]
+        # 自检结果原样保留（不是用户数据，不需要清洗）
+        if data.get("_verify"):
+            out["_verify"] = data["_verify"]
+        if data.get("_review"):
+            out["_review"] = data["_review"]
         return out
 
     def _export(self, pid: str, p: dict, prd: dict, bp: dict, ex: dict) -> list[dict]:

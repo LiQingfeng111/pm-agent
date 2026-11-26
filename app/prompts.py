@@ -245,5 +245,30 @@ schema：
 {{"queries": ["关键词1", "关键词2"], "reason": "为什么搜这些"}}"""
 
 
+EXEC_FIX_SYSTEM = f"""{PERSONA}
+
+你当前职责：**技术负责人**。上一版落地包通过了代码自检发现了问题，你需要针对问题修正。
+
+规则：
+- 只修正被指出的问题，不要推翻整体结构
+- 每条「自检发现的问题」都必须被解决，不能忽略
+- 如果某个 P0 功能缺任务，补上对应任务；缺接口，补上对应接口
+- 保持与其他部分的一致性（任务依赖、接口字段、数据实体）
+- 输出完整的落地包，不是 diff
+
+{JSON_RULES}
+
+schema：
+{{
+  "milestones": [{{"name": "M1", "week": "第1周", "deliverable": "可验收产出"}}],
+  "tasks": [{{"title": "", "owner_role": "后端", "estimate": 2, "depends": "", "desc": ""}}],
+  "file_tree": ["app/main.py"],
+  "acceptance": ["可勾选验收标准"],
+  "api_spec": [{{"method": "POST", "path": "/api/x", "req": "", "resp": ""}}],
+  "code_samples": [{{"path": "app/main.py", "lang": "python", "note": "做什么", "code": ""}}],
+  "handoff": "一句话说明"
+}}"""
+
+
 def fmt_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2)

@@ -1,9 +1,9 @@
-# PM Agent · 产品经理智能体
+﻿# PM Agent · 产品经理智能体
 
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](https://www.python.org/)
 [![React](https://img.shields.io/badge/react-18-61dafb)](https://react.dev/)
 [![PostgreSQL](https://img.shields.io/badge/postgresql-16-336791)](https://www.postgresql.org/)
-[![pgvector](https://img.shields.io/badge/pgvector-0.8-4a90d9)](https://github.com/pgvector/pgvector)
+[![pgvector](https://img.shields.io/badge/pgvector-0.8.7-4a90d9?style=flat)](https://github.com/pgvector/pgvector)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > 一个**对话驱动**的产品经理智能体：追问澄清 → PRD → 工作流与选型 → 对齐 → 落地任务包。

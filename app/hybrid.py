@@ -111,17 +111,49 @@ async def hybrid_search_hits(
     # 实测语义召回的 top-3 命中率更高，关键词路主要补长尾
     fused = rrf_fuse([sem_ids, kw_ids], weights=[0.6, 0.4])
 
+    # ---- 语义门槛：剔除"排名靠前但语义无关"的噪声 ----
+    # 实测标定的值：
+    #   相关（宠物医院资料）  0.72 ~ 0.79
+    #   无关（云雀客服/抖音） 0.48
+    #   相关（工单分诊资料）  0.55 ~ 0.59
+    #   相关（pgvector 教程） 0.61 ~ 0.71
+    #
+    # 取 0.52 作为下限：能滤掉 0.48 的噪声，
+    # 又不会误杀 0.55 的工单分诊类结果。
+    # 关键词命中的条目门槛再降 20%（字面匹配本身就是佐证）。
+    sim_map: dict[str, float] = {}
+    try:
+        if sem:
+            sim_map = {key(h): float(h.get("score") or 0) for h in sem}
+    except Exception:  # noqa: BLE001
+        pass
+
+    SIM_FLOOR = 0.52
     out: list[dict] = []
-    for uid, score in fused[:top_k]:
+    dropped = 0
+    for uid, score in fused:
         h = dict(by_key.get(uid) or {})
         if not h:
             continue
-        h["rrf_score"] = round(score, 6)
-        # 标记命中来源，便于调试
-        in_sem = uid in sem_ids
+        # 语义分已知且过低 → 剔除（但因词命中说明有字面匹配，放宽松些）
+        sim = sim_map.get(uid, -1.0)
         in_kw = uid in kw_ids
-        h["from"] = "sem+kw" if (in_sem and in_kw) else ("sem" if in_sem else "kw")
+        if sim >= 0 and sim < SIM_FLOOR and not in_kw:
+            dropped += 1
+            continue
+        if sim >= 0 and sim < SIM_FLOOR * 0.8 and in_kw:
+            dropped += 1
+            continue
+        h["rrf_score"] = round(score, 6)
+        if sim >= 0:
+            h["sim"] = round(sim, 4)
+        h["from"] = "sem+kw" if (uid in sem_ids and in_kw) else ("sem" if uid in sem_ids else "kw")
         out.append(h)
+        if len(out) >= top_k:
+            break
+
+    if dropped:
+        print(f"[hybrid] 剔除 {dropped} 条语义无关结果")
     return out
 
 

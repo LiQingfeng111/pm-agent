@@ -179,39 +179,84 @@ def check_consistency(prd: dict, ex: dict, report: Report) -> None:
                    f"{p0_count} 个 P0 功能但只有 {len(apis)} 个接口，可能覆盖不全")
 
     # ---- 3. 数据契约的实体名是否出现在接口里 ----
+    # 判断策略（实测踩坑后调整）：
+    #
+    # 原来只看语义相似度，结果 CON-004 在 6 个项目里报了 14 次，
+    # 全是误报：数据实体「工单」明明有 /api/tickets 等 4 个接口对应，
+    # 但相似度只有 0.47 —— 因为接口描述写的是"JSON 数组，每项：body、
+    # subject、channel"，压根没出现"工单"两个字，纯语义救不回来。
+    #
+    # 现在改成分层判断：
+    # 1. 路径/字段名精确匹配（最可靠）—— /api/tickets ↔ 工单
+    # 2. 中文子串匹配
+    # 3. 语义兜底（前两者都不中时才用，且门槛更低）
+    ENTITY_EN_MAP = {
+        "工单": ["ticket", "tickets"],
+        "派单": ["dispatch", "assignment"],
+        "规则": ["config", "configs", "rule", "rules"],
+        "日志": ["log", "logs", "task", "tasks"],
+        "术语": ["glossar", "term", "terms"],
+        "批次": ["batch", "batches"],
+        "文档": ["doc", "docs", "document", "file", "files"],
+        "用户": ["user", "users"],
+        "订单": ["order", "orders"],
+        "商品": ["product", "products", "item", "items"],
+        "会议": ["meeting", "meetings", "room", "rooms"],
+        "论文": ["paper", "thesis", "document"],
+        "简历": ["resume", "cv"],
+        "审核": ["review", "audit"],
+        "指标": ["metric", "metrics", "stat", "stats"],
+        "任务": ["task", "tasks", "job", "jobs"],
+    }
+
     for c in contract:
         entity = (c.get("entity") or "").strip()
         if not entity:
             continue
 
-        # 语义结果优先（实体名是中文，接口路径是英文，字符串必然对不上）
+        # 实体名可能带英文括注，拆出来
+        ens = re.findall(r"[（(]([A-Za-z][A-Za-z0-9_]*)", entity)
+        zh = re.sub(r"[（(].*?[)）]", "", entity).strip()
+
+        # --- 判据 1：路径里有没有对应的英文词 ---
+        probes: list[str] = [e.lower() for e in ens]
+        for kw, mapping in ENTITY_EN_MAP.items():
+            if kw in zh:
+                probes.extend(mapping)
+        # 中文名按 2 字切分，用于字段名比对（如「任务与日志」→「任务」「日志」）
+        zh_parts = [p for p in re.split(r"[与和、及]", zh) if len(p) >= 2]
+        for p in zh_parts:
+            for kw, mapping in ENTITY_EN_MAP.items():
+                if kw in p:
+                    probes.extend(mapping)
+
+        path_text = " ".join(
+            f"{a.get('path','')} {a.get('req','')} {a.get('resp','')}".lower()
+            for a in apis
+        )
+        hit_path = any(p in path_text for p in dict.fromkeys(probes) if p)
+
+        # --- 判据 2：中文子串 ---
+        hit_zh = bool(zh and len(zh) >= 2 and zh in path_text)
+        if not hit_zh and zh_parts:
+            hit_zh = any(p in path_text for p in zh_parts)
+
+        if hit_path or hit_zh:
+            continue  # 明确有对应接口，不报
+
+        # --- 判据 3：语义兜底 ---
         sem = _sem_cache.get(f"entity::{entity}")
         if sem is not None:
             covered, score, matched = sem
             if not covered:
                 report.add("warn", "CON-004", f"数据实体「{entity}」",
-                           f"接口里没有语义对应的路径（最高相似度 {score:.2f}，"
-                           f"最接近「{matched[:30]}」）",
+                           f"接口里找不到对应（路径无关键词，语义最高 {score:.2f}）",
                            "确认这个实体靠哪个接口读写")
             continue
 
-        # 兜底：英文名/中文名/复数
-        ens = re.findall(r"[（(]([A-Za-z][A-Za-z0-9_]*)", entity)
-        zh = re.sub(r"[（(].*?[)）]", "", entity).strip()
-
-        hit = False
-        for en in ens:
-            e = en.lower()
-            if re.search(rf"\b{e}s?\b", api_text) or f"/{e}" in api_text or e in api_text:
-                hit = True
-                break
-        if not hit and zh and len(zh) >= 2 and zh in api_text:
-            hit = True
-
-        if not hit:
-            report.add("warn", "CON-004", f"数据实体「{entity}」",
-                       "接口里没有明显的对应路径，可能缺 CRUD",
-                       "确认这个实体靠哪个接口读写")
+        report.add("warn", "CON-004", f"数据实体「{entity}」",
+                   "接口里没有明显的对应路径，可能缺 CRUD",
+                   "确认这个实体靠哪个接口读写")
 
     # ---- 4. 验收标准是否都有支撑 ----
     if len(acceptance) > len(apis) + len(tasks):

@@ -79,29 +79,58 @@ class VectorService:
 
     # ---------------- 检索结果 ----------------
 
-    async def index_search_results(self, since_minutes: int = 120) -> int:
-        """给最近的抓取结果补向量。"""
+    async def index_search_results(self, since_minutes: int = 0, batch: int = 200) -> int:
+        """给抓取结果补向量。
+
+        修复说明：原来 since_minutes 默认 120，只补"最近两小时"抓的，
+        更早的永远补不上 —— 实测库里 340 条有 207 条（61%）没有向量，
+        语义检索根本搜不到它们。
+
+        现在默认 0 = 不设时间窗口，把所有缺向量的都补上。
+        分批处理避免一次编码太多把内存打满。
+        """
         if not self.ready():
             return 0
-        with self.store.cursor() as cur:
-            cur.execute(
-                """SELECT h.id, h.title, h.snippet FROM search_hits h
-                   LEFT JOIN hit_vectors v ON v.hit_id = h.id AND v.model = %s
-                   WHERE v.id IS NULL
-                     AND h.created_at > now() - make_interval(mins => %s)
-                   ORDER BY h.id DESC LIMIT 100""",
-                (self.model, since_minutes),
+
+        total = 0
+        while True:
+            with self.store.cursor() as cur:
+                if since_minutes > 0:
+                    cur.execute(
+                        """SELECT h.id, h.title, h.snippet, h.body FROM search_hits h
+                           LEFT JOIN hit_vectors v ON v.hit_id = h.id AND v.model = %s
+                           WHERE v.id IS NULL
+                             AND h.created_at > now() - make_interval(mins => %s)
+                           ORDER BY h.id DESC LIMIT %s""",
+                        (self.model, since_minutes, batch),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT h.id, h.title, h.snippet, h.body FROM search_hits h
+                           LEFT JOIN hit_vectors v ON v.hit_id = h.id AND v.model = %s
+                           WHERE v.id IS NULL
+                           ORDER BY h.id DESC LIMIT %s""",
+                        (self.model, batch),
+                    )
+                rows = [dict(r) for r in cur.fetchall()]
+            if not rows:
+                break
+
+            # 标题 + 摘要 + 正文开头一起编码，召回更准
+            texts = [
+                f"{r['title']}。{r.get('snippet') or ''}。{(r.get('body') or '')[:200]}"[:512]
+                for r in rows
+            ]
+            vecs = await embed.embed(texts)
+            if not vecs or len(vecs) != len(rows):
+                break
+            n = self.store.upsert_hit_vectors(
+                self.model, [(int(r["id"]), v) for r, v in zip(rows, vecs)]
             )
-            rows = [dict(r) for r in cur.fetchall()]
-        if not rows:
-            return 0
-        texts = [f"{r['title']}。{r.get('snippet') or ''}"[:512] for r in rows]
-        vecs = await embed.embed(texts)
-        if not vecs:
-            return 0
-        return self.store.upsert_hit_vectors(
-            self.model, [(int(r["id"]), v) for r, v in zip(rows, vecs)]
-        )
+            total += n
+            if len(rows) < batch:
+                break
+        return total
 
     async def search_hits(self, text: str, limit: int = 8) -> list[dict]:
         """语义召回历史资料，供调研时复用。"""

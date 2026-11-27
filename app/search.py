@@ -17,6 +17,7 @@ from urllib.parse import urlencode, unquote, urlparse, parse_qs
 
 import httpx
 
+from . import hybrid
 from .config import settings
 
 UA = (
@@ -285,50 +286,55 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
     seen: set[str] = set()
     reused_count = 0
 
-    # ---------- 第一优先：向量检索历史资料 ----------
-    if _store is not None and _store.vector_enabled:
-        try:
-            from . import embed as _embed
+    # ---------- 第一阶段：库里已有的资料，双路召回 + RRF 融合 ----------
+    # 每个查询取 POOL 个候选做融合，再截 TOPK。
+    # 不设相似度阈值，靠相对排名筛选 —— 因为最优阈值随查询类型变化很大。
+    LIB_POOL = 20
+    LIB_TOPK = max(3, (top_k or settings.SEARCH_TOP_K))
 
-            if _embed.available():
-                for q in queries:
-                    vecs = await _embed.embed([q])
-                    if not vecs:
-                        continue
-                    # 也从向量里找
-                    hits = _store.search_hits_semantic(
-                        _embed_model_label(), vecs[0], limit=4, min_score=0.45
-                    )
-                    for h in hits:
-                        u = h.get("url", "")
-                        if u and u not in seen:
-                            seen.add(u)
-                            merged.append({
-                                "title": h.get("title") or "",
-                                "url": u,
-                                "snippet": h.get("snippet") or "",
-                                "source": "vector",
-                                "score": h.get("score"),
-                                "query": q,
-                            })
-                            reused_count += 1
-        except Exception as e:  # noqa: BLE001
-            print(f"[search] 向量检索失败，转外部抓取：{type(e).__name__}: {e}")
+    if _store is not None:
+        for q in queries:
+            try:
+                lib_hits = await hybrid.hybrid_search_hits(
+                    _store, q, top_k=LIB_TOPK, pool=LIB_POOL
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[search] 混合检索失败：{type(e).__name__}: {e}")
+                lib_hits = []
 
-    # ---------- 第二优先：外部抓取（补齐） ----------
-    need_more = len(merged) < max(3, (top_k or settings.SEARCH_TOP_K))
+            for h in lib_hits:
+                u = h.get("url", "")
+                if u and u not in seen:
+                    seen.add(u)
+                    merged.append({
+                        "title": h.get("title") or "",
+                        "url": u,
+                        "snippet": h.get("snippet") or "",
+                        "source": "lib",
+                        "rrf": h.get("rrf_score"),
+                        "from": h.get("from"),
+                        "query": q,
+                    })
+                    reused_count += 1
+
+    # ---------- 第二阶段：外部抓取补齐 ----------
+    # 库里的不够就外抓。抓完立刻回填向量，下次就能被召回 ——
+    # 这是修复「61% 数据没有向量」的关键：抓完就地补，不等下次启动。
+    need_more = len(merged) < LIB_TOPK
     if need_more:
         batches, gh_batches = await asyncio.gather(
             asyncio.gather(*(search(q, top_k) for q in queries)),
             asyncio.gather(*(github.search_repos(q, 3) for q in queries[:2])),
         )
 
+        fresh: list[dict] = []
         for q, items in zip(queries[:2], gh_batches):
             for it in items:
                 u = it.get("url", "")
                 if u and u not in seen:
                     seen.add(u)
                     merged.append({**it, "query": q})
+                    fresh.append(it)
 
         for q, items in zip(queries, batches):
             for it in items:
@@ -337,6 +343,19 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
                     continue
                 seen.add(u)
                 merged.append({**it, "query": q})
+                fresh.append(it)
+
+        # 新抓的结果立即补向量，避免"抓了但语义路搜不到"
+        if fresh and _store is not None and getattr(_store, "vector_enabled", False):
+            try:
+                from .vector_service import VectorService
+
+                vs = VectorService(_store)
+                n = await vs.index_search_results(batch=100)
+                if n:
+                    print(f"[search] 已回填 {n} 条新抓结果的向量")
+            except Exception as e:  # noqa: BLE001
+                print(f"[search] 回填向量失败（不影响本次结果）：{e}")
 
     picked = merged[: max(1, read_pages)]
     pages = await asyncio.gather(*(page_text(it["url"]) for it in picked))
@@ -347,8 +366,18 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
     lines: list[str] = []
     for i, it in enumerate(merged, 1):
         src = it.get("source") or "网页"
-        tag = "GitHub" if src == "github" else ("向量复用" if src == "vector" else "网页")
-        score = f" 相似度{it['score']:.2f}" if it.get("score") else ""
+        if src == "github":
+            tag = "GitHub"
+        elif src == "lib":
+            frm = it.get("from") or "sem"
+            tag = {"sem+kw": "库·双路", "sem": "库·语义", "kw": "库·关键词"}.get(frm, "库")
+        else:
+            tag = "网页"
+        score = ""
+        if it.get("rrf"):
+            score = f" RRF{it['rrf']:.4f}"
+        elif it.get("score"):
+            score = f" 相似度{it['score']:.2f}"
         lines.append(f"[{i}][{tag}{score}] {it['title']}\n    {it['url']}\n    {it.get('snippet','')}")
         if it.get("page"):
             lines.append(f"    正文摘录：{it['page'][:600]}")
@@ -363,8 +392,6 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
 
 def _embed_model_label() -> str:
     """向量表里记录的模型标识，与 embed 模块保持一致。"""
-    from .config import settings
-
     return settings.EMBED_MODEL
 
 

@@ -658,6 +658,41 @@ class PgStore:
             rows = [dict(r) for r in cur.fetchall()]
         return [r for r in rows if float(r.get("score") or 0) >= min_score]
 
+    def search_hits_keyword(self, query: str, limit: int = 10) -> list[dict]:
+        """关键词检索历史抓取结果（BM25 的全库版本）。
+
+        说明为什么不是真 BM25：
+        PostgreSQL 没有内置 BM25。真要用得装 pg_search 或 paradedb 扩展，
+        或者在应用层自己算（需要拉全库文档建词频表）。
+        当前数据量（几百到几万条）用 pg_trgm 的 similarity 排序，
+        配合 GIN 索引效果接近，且零额外依赖。
+
+        和语义路的分工：
+        - 语义：理解"上下文管理"≈"记忆机制"
+        - 关键词：精确命中"pgvector""RRF"这类术语，语义路容易漏
+        """
+        like = f"%{query}%"
+        with self.cursor() as cur:
+            cur.execute(
+                """SELECT title, url, snippet,
+                          GREATEST(
+                            similarity(coalesce(title,''), %s),
+                            similarity(coalesce(snippet,''), %s) * 0.8,
+                            similarity(coalesce(body,''), %s) * 0.6
+                          ) AS score
+                   FROM search_hits
+                   WHERE coalesce(title,'') ILIKE %s
+                      OR coalesce(snippet,'') ILIKE %s
+                      OR coalesce(body,'') ILIKE %s
+                      OR to_tsvector('simple',
+                           coalesce(title,'') || ' ' || coalesce(body,''))
+                         @@ plainto_tsquery('simple', %s)
+                   ORDER BY score DESC
+                   LIMIT %s""",
+                (query, query, query, like, like, like, query, limit),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
     def search_hits_semantic(
         self, model: str, vec: list[float], limit: int = 10, min_score: float = 0.4
     ) -> list[dict]:

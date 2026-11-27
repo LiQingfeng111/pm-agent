@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -11,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .config import STAGE_LABELS, STAGES, settings
+from .config import ROOT, STAGE_LABELS, STAGES, settings
 from .engine import Engine, render_blueprint_md, render_exec_md, render_prd_md
 from .llm import llm
 from .search import bind_store as bind_search_store
@@ -101,6 +102,58 @@ async def health() -> dict[str, Any]:
         "github": gh_h,
         "db": db_h,
         "model": settings.LLM_MODEL,
+        "stages": [{"key": s, "label": STAGE_LABELS[s]} for s in STAGES],
+    }
+
+
+@app.get("/api/architecture")
+async def architecture() -> dict:
+    """返回架构文档与运行时统计，供前端「架构」页渲染。
+
+    文档来源：docs/ARCHITECTURE.md（由 scripts/gen_flowchart.py 生成）。
+    这里同时返回让文档中的数字与实际运行状态一致所需的实时数据，
+    避免文档写着 19 条规则、实际已经改了 21 条这种脱节。
+    """
+    from . import verify as _verify
+
+    doc_path = ROOT / "docs" / "ARCHITECTURE.md"
+    try:
+        md = doc_path.read_text(encoding="utf-8")
+    except OSError:
+        md = ""
+
+    # 提取 mermaid 代码块，前端直接渲染，不用自己解析 Markdown
+    blocks = re.findall(r"```mermaid\r?\n(.*?)```", md, re.S)
+
+    # 运行时事实
+    runtime: dict[str, Any] = {}
+    try:
+        runtime["vector"] = store.vector_stats()
+    except Exception:  # noqa: BLE001
+        runtime["vector"] = {"enabled": False}
+    try:
+        with store.cursor() as cur:
+            cur.execute(
+                """SELECT
+                     (SELECT count(*) FROM projects) AS projects,
+                     (SELECT count(*) FROM memories)  AS memories,
+                     (SELECT count(*) FROM messages)  AS messages"""
+            )
+            runtime.update(dict(cur.fetchone() or {}))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 规则条数：从代码里数，不写死
+    rule_codes = sorted({m for m in re.findall(r'"((?:PRD|CON|EXEC)-\d{3})"', 
+                                               (ROOT / "app" / "verify.py").read_text(encoding="utf-8"))})
+
+    return {
+        "ok": bool(md),
+        "markdown": md,
+        "mermaid": blocks,
+        "runtime": runtime,
+        "rule_count": len(rule_codes),
+        "rule_codes": rule_codes,
         "stages": [{"key": s, "label": STAGE_LABELS[s]} for s in STAGES],
     }
 

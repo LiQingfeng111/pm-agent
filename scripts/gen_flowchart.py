@@ -337,7 +337,25 @@ CONTEXT_FLOW = """
 """
 
 
+def count_rules() -> int:
+    """从 verify.py 里数实际规则条数，避免文档写死数字后跟代码脱节。"""
+    import re
+
+    src = (ROOT / "app" / "verify.py").read_text(encoding="utf-8")
+    codes = set(re.findall(r'"((?:PRD|CON|EXEC)-\d{3})"', src))
+    return len(codes)
+
+
 def main() -> int:
+    n_rules = count_rules()
+    print(f"实际规则条数: {n_rules}")
+
+    # 把模板里的 19 替换成实际数字
+    global MAIN_FLOW, TECH_STACK, VERIFY_RULES
+    MAIN_FLOW = MAIN_FLOW.replace("19 条规则", f"{n_rules} 条规则")
+    TECH_STACK = TECH_STACK.replace("19 条规则", f"{n_rules} 条规则")
+    VERIFY_RULES = VERIFY_RULES.replace("共 19 条", f"共 {n_rules} 条")
+
     content = f"""# 架构与 Agent Loop
 
 本文档描述 Agent 的完整执行逻辑，便于审查和修改。

@@ -42,6 +42,16 @@ export const api = {
       vector?: { enabled?: boolean; dim?: number; memories?: number; hits?: number };
     }>('/api/stats'),
 
+  architecture: () =>
+    json<{
+      ok: boolean;
+      markdown: string;
+      mermaid: string[];
+      runtime: Record<string, any>;
+      rule_count: number;
+      rule_codes: string[];
+    }>('/api/architecture'),
+
   listProjects: () => json<{ projects: Project[] }>('/api/projects'),
 
   createProject: (idea: string) =>

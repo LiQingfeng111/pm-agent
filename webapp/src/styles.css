@@ -1,4 +1,4 @@
-﻿/* ==========================================================================
+/* ==========================================================================
    PM Agent — 设计系统
    注意：React 版组件没有 id，所有样式必须走 class，禁止再用 #id 选择器
    ========================================================================== */
@@ -1108,6 +1108,123 @@ button, textarea, input, select { font-family: inherit; }
   border-radius: var(--r);
 }
 .welcome-chat .composer-foot { padding: 0 2px; }
+
+/* ==========================================================================
+   架构面板
+   ========================================================================== */
+
+.arch { display: flex; flex-direction: column; gap: 10px; }
+
+.arch-tabs {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--line);
+}
+.arch-tab {
+  background: var(--bg-2); border: 1px solid var(--line);
+  color: var(--txt-3); font-size: 11.5px; padding: 4px 10px;
+  border-radius: 7px; cursor: pointer; font-family: inherit;
+  transition: all .13s;
+}
+.arch-tab:hover { color: var(--txt); border-color: var(--line-3); }
+.arch-tab.active {
+  background: var(--accent-dim); border-color: var(--accent);
+  color: #d2e2ff; font-weight: 600;
+}
+.arch-badge {
+  margin-left: auto; font-size: 10px; color: var(--txt-4);
+  font-family: var(--mono);
+}
+
+/* 流程图容器 */
+.arch-graph {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 10px;
+  overflow: auto;
+  max-height: 62vh;
+  min-height: 240px;
+}
+.arch-graph svg { display: block; margin: 0 auto; }
+
+.arch-legend {
+  display: flex; flex-wrap: wrap; gap: 14px;
+  font-size: 10.5px; color: var(--txt-4);
+  padding: 2px 4px;
+}
+.arch-legend span { display: flex; align-items: center; gap: 5px; }
+.arch-legend i {
+  width: 10px; height: 10px; border-radius: 3px; display: inline-block;
+}
+.lg-shape   { background: #1d2531; border: 1.5px solid #5b8dff; border-radius: 999px !important; }
+.lg-service { background: #1d2531; border: 1.5px solid #8b6bff; }
+.lg-branch  { background: #1d2531; border: 1.5px solid #ffb454; transform: rotate(45deg); }
+.lg-step    { background: #1d2531; border: 1.5px solid #3a485c; }
+
+/* 文档渲染 */
+.arch-doc { font-size: 12px; color: var(--txt-2); line-height: 1.75; }
+.arch-doc h3 {
+  font-size: 12.5px; margin: 16px 0 8px; color: var(--txt);
+  font-weight: 620; padding-bottom: 5px; border-bottom: 1px solid var(--line);
+}
+.arch-doc h4 { font-size: 12px; margin: 12px 0 6px; color: var(--txt-2); font-weight: 600; }
+.arch-doc p { margin: 6px 0; }
+.arch-doc ul, .arch-doc ol { margin: 6px 0; padding-left: 18px; }
+.arch-doc li { margin: 3px 0; line-height: 1.65; }
+.arch-doc code {
+  font-family: var(--mono); font-size: 11px;
+  background: var(--bg-3); padding: 1px 5px; border-radius: 4px;
+  color: #a8c7ff;
+}
+.arch-doc pre {
+  background: #080c12; border: 1px solid var(--line);
+  border-radius: var(--r-sm); padding: 10px; overflow-x: auto;
+  font-family: var(--mono); font-size: 10.5px; line-height: 1.6;
+  color: #c3d3e8; margin: 8px 0;
+}
+.arch-doc table {
+  width: 100%; border-collapse: collapse; margin: 8px 0;
+  font-size: 11px; line-height: 1.55;
+}
+.arch-doc th, .arch-doc td {
+  border: 1px solid var(--line); padding: 5px 7px;
+  text-align: left; vertical-align: top;
+}
+.arch-doc th { background: var(--bg-3); color: var(--txt-2); font-weight: 600; }
+.arch-doc b { color: var(--txt); font-weight: 620; }
+
+/* 规则代码标签 */
+.arch-rule-codes {
+  display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px;
+}
+.rule-chip {
+  font-family: var(--mono); font-size: 9.5px;
+  padding: 2px 6px; border-radius: 5px;
+  border: 1px solid var(--line-2); background: var(--bg-2);
+  color: var(--txt-3);
+}
+.rule-chip[data-kind='PRD']  { color: #8fb4ff; border-color: rgba(91,141,255,.35); }
+.rule-chip[data-kind='CON']  { color: #ffc978; border-color: rgba(255,180,84,.35); }
+.rule-chip[data-kind='EXEC'] { color: #9fe8c8; border-color: rgba(53,210,154,.35); }
+
+/* 运行时统计 */
+.arch-runtime {
+  margin-top: 8px; padding: 11px 13px;
+  background: var(--bg-2); border: 1px solid var(--line);
+  border-radius: var(--r);
+}
+.arch-runtime-title {
+  font-size: 11px; color: var(--txt-4); margin-bottom: 9px;
+  text-transform: uppercase; letter-spacing: .08em;
+}
+.arch-runtime-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+}
+.arch-stat-v {
+  font-family: var(--mono); font-size: 15px; font-weight: 700;
+  color: var(--txt); line-height: 1.2;
+}
+.arch-stat-l { font-size: 9.5px; color: var(--txt-4); margin-top: 1px; }
 
 /* ==========================================================================
    响应式

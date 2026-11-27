@@ -5,6 +5,7 @@ import type { Versions } from '../useSession';
 import FlowGraph from './FlowGraph';
 import DocView from './DocView';
 import StackPanel from './StackPanel';
+import ArchitecturePanel from './ArchitecturePanel';
 
 const TABS = [
   ['blueprint', '工作流'],
@@ -12,6 +13,7 @@ const TABS = [
   ['prd', 'PRD'],
   ['exec', '落地包'],
   ['files', '文件'],
+  ['arch', '架构'],
 ] as const;
 
 interface Props {
@@ -27,6 +29,9 @@ interface Props {
 }
 
 export default function SidePanels(p: Props) {
+  // 架构面板有独立的子标签，放在这里以便切换主 tab 后保持选择
+  const [archTab, setArchTab] = useState<'flow' | 'loops' | 'stack' | 'rules'>('flow');
+
   return (
     <section className={`panel ${p.open ? 'open' : ''}`}>
       <div className="tabs">
@@ -60,6 +65,14 @@ export default function SidePanels(p: Props) {
         </div>
         <div className={`tab-body ${p.tab === 'files' ? 'active' : ''}`}>
           {p.tab === 'files' && <FilesPane pid={p.pid} />}
+        </div>
+        <div className={`tab-body ${p.tab === 'arch' ? 'active' : ''}`}>
+          {p.tab === 'arch' && (
+            <ArchitecturePanel
+              tab={archTab}
+              onTab={(t) => { setArchTab(t); }}
+            />
+          )}
         </div>
       </div>
     </section>

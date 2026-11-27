@@ -212,12 +212,55 @@ class Engine:
                 target = lack[0]
                 questions = [{
                     "id": "auto",
+                    "slot": next((k for k, v in REQUIRED.items() if v == target), ""),
                     "question": f"还差一项关键信息：{target}。能具体说说吗？",
                     "why": "这一项会直接决定 PRD 里的功能边界和验收标准",
                     "plain": "不用写技术细节，用你平时说的话讲清楚就行",
                     "options": ["我来描述一下", "你先给几个例子我挑", "这项暂时不确定"],
                 }]
                 reply = (reply or "") + f"\n\n（还缺：{'、'.join(lack)}）"
+
+        # ---- 防止对已填槽位重复追问 ----
+        # 实测问题：模型认为用户的答案"太笼统"，会连续 4 轮问同一个槽位，
+        # 用户每轮都答了、槽位也填进去了，但模型还是要再问，形成死循环。
+        #
+        # 关键点：不能只看"槽位有没有值" —— 模型每轮都会自己填 slots，
+        # 首轮就给 problem/users 兜底猜一个值。用那个值判断会把首轮问题
+        # 全过滤掉（实测踩过：首轮返回 0 个问题）。
+        #
+        # 所以只认「用户亲自答过」的槽位：把 answers 里出现过的 slot
+        # 记进 _answered，只对这些做去重。
+        answered: set[str] = set(prd.get("_answered") or [])
+        for a in (answers or []):
+            if isinstance(a, dict) and a.get("slot"):
+                answered.add(str(a["slot"]).strip())
+
+        ASK_AGAIN_LIMIT = 1
+        ask_counts: dict[str, int] = (prd.get("_ask_counts") or {})
+
+        kept_qs = []
+        for q in questions:
+            s = str(q.get("slot") or "").strip()
+            # 没标 slot，或用户没亲自答过 → 照常问
+            if not s or s not in answered:
+                kept_qs.append(q)
+                continue
+            # 用户答过这个槽位，看已追问几次
+            n = int(ask_counts.get(s, 0))
+            if n < ASK_AGAIN_LIMIT:
+                kept_qs.append(q)
+                ask_counts[s] = n + 1
+            else:
+                print(f"[engine] 跳过重复追问：{s}（用户已答，且追问过 {n} 次）")
+
+        if len(kept_qs) != len(questions):
+            questions = kept_qs
+            prd["_ask_counts"] = ask_counts
+            prd["_answered"] = list(answered)
+            # 问题全被过滤 + 关键项都齐了 → 直接放行
+            if not questions and not conflict and can_finish:
+                ready = True
+                print("[engine] 已填槽位不再追问，自动放行 ready")
 
         self.store.update_project(
             pid, prd_json=prd, completeness=completeness,

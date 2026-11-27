@@ -368,6 +368,80 @@ button, textarea, input, select { font-family: inherit; }
   color: #d2e2ff; font-weight: 550;
 }
 
+/* 第四个选项：自己填 */
+.opt-custom {
+  border-style: dashed;
+  color: var(--txt-3);
+}
+.opt-custom:hover { border-color: var(--accent); color: var(--accent); }
+.opt-custom.on {
+  border-style: solid;
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: #d2e2ff;
+}
+
+/* 自定义输入框 */
+.q-custom-input {
+  width: 100%;
+  margin-top: 8px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-sm);
+  color: var(--txt);
+  padding: 8px 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  outline: none;
+  font-family: inherit;
+}
+.q-custom-input::placeholder { color: var(--txt-4); }
+.q-custom-input:focus {
+  box-shadow: 0 0 0 3px rgba(91, 141, 255, .12);
+}
+
+/* 已答过的题：左侧竖线变绿 */
+.q[data-answered='y'] { border-left-color: var(--ok); }
+
+/* ===== 提交区：固定在卡片底部，始终可见 ===== */
+.qsubmit {
+  position: sticky;
+  bottom: -13px;                 /* 抵消 .bubble 的 padding */
+  margin: 14px -16px -13px;      /* 横向撑满气泡 */
+  padding: 11px 16px;
+  background: linear-gradient(180deg, rgba(17,22,31,.85), var(--bg-1) 45%);
+  border-top: 1px solid var(--line-2);
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  backdrop-filter: blur(6px);
+  z-index: 2;
+}
+.qsubmit-info { font-size: 11.5px; color: var(--txt-3); min-width: 0; }
+.qs-hint { color: var(--txt-4); }
+.qs-count { color: var(--txt-2); }
+.qs-count b { color: var(--ok); font-size: 13px; }
+.qs-rest { color: var(--txt-4); }
+
+.qsubmit-btn {
+  flex: none;
+  padding: 9px 22px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.qs-enter {
+  font-size: 11px; opacity: .7;
+  border: 1px solid rgba(255,255,255,.35);
+  border-radius: 4px; padding: 0 4px; line-height: 1.4;
+}
+
 /* 清晰度 */
 .score {
   display: flex; align-items: center; gap: 9px;

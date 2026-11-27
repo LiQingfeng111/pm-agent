@@ -131,7 +131,45 @@ class Engine:
         # 话题冲突时保住原槽位，避免被新话题静默覆盖
         if not conflict:
             prd["_slots"] = slots
-        ready = bool(data.get("ready_for_prd")) and not conflict
+
+        # ---- 收尾条件校验：不让模型过早放行 ----
+        # 模型有时会在信息还缺的情况下给 ready_for_prd=true，
+        # 这里用代码做一次硬校验，缺关键项就强制继续问。
+        REQUIRED = {
+            "problem": "要解决的具体问题",
+            "users": "谁会用它",
+            "core_actions": "Agent 具体替人做什么",
+            "delivery_form": "交付形态",
+            "success_metrics": "可量化的验收标准",
+        }
+
+        def slot_filled(v) -> bool:
+            if isinstance(v, list):
+                return any(str(x).strip() for x in v)
+            return bool(v and str(v).strip())
+
+        missing = [label for key, label in REQUIRED.items() if not slot_filled(slots.get(key))]
+        has_boundary = slot_filled(slots.get("constraints")) or slot_filled(slots.get("non_goals"))
+
+        can_finish = not missing and has_boundary
+        ready = bool(data.get("ready_for_prd")) and not conflict and can_finish
+
+        # 模型说 ready 但代码判断还缺 → 驳回，并让它补问
+        if data.get("ready_for_prd") and not can_finish and not conflict:
+            lack = missing + ([] if has_boundary else ["明确的边界（不做什么）"])
+            print(f"[engine] 驳回过早的 ready：还缺 {lack}")
+            ready = False
+            # 如果模型这轮没给问题，构造兜底追问，避免对话卡住
+            if not questions:
+                target = lack[0]
+                questions = [{
+                    "id": "auto",
+                    "question": f"还差一项关键信息：{target}。能具体说说吗？",
+                    "why": "这一项会直接决定 PRD 里的功能边界和验收标准",
+                    "plain": "不用写技术细节，用你平时说的话讲清楚就行",
+                    "options": ["我来描述一下", "你先给几个例子我挑", "这项暂时不确定"],
+                }]
+                reply = (reply or "") + f"\n\n（还缺：{'、'.join(lack)}）"
 
         self.store.update_project(
             pid, prd_json=prd, completeness=completeness,

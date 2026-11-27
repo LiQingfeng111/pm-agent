@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { Action, Question, Slots } from '../types';
 
 const SLOT_LABELS: Record<string, string> = {
@@ -15,6 +16,9 @@ interface Props {
   payload: Record<string, any>;
   selected: Record<number, string[]>;
   setSelected: (fn: (prev: Record<number, string[]>) => Record<number, string[]>) => void;
+  /** 用户自己补充的自由文本，按题号存 */
+  customs: Record<number, string>;
+  setCustoms: (fn: (prev: Record<number, string>) => Record<number, string>) => void;
   onSend: (text: string) => void;
   onAction: (action: Action, label: string) => void;
   onRedirect: () => void;
@@ -24,6 +28,8 @@ export default function QuestionCard({
   payload,
   selected,
   setSelected,
+  customs,
+  setCustoms,
   onSend,
   onAction,
   onRedirect,
@@ -32,6 +38,9 @@ export default function QuestionCard({
   const slots: Slots = payload.slots ?? {};
   const completeness = payload.completeness ?? 0;
 
+  // 每题是否展开「自己填」
+  const [editing, setEditing] = useState<Record<number, boolean>>({});
+
   const toggle = (qi: number, opt: string) => {
     setSelected((prev) => {
       const cur = prev[qi] ?? [];
@@ -39,9 +48,26 @@ export default function QuestionCard({
     });
   };
 
-  const picked = Object.entries(selected)
-    .flatMap(([qi, opts]) => opts.map((o) => `${questions[Number(qi)]?.question ?? ''}：${o}`))
-    .filter(Boolean);
+  const toggleEdit = (qi: number) => {
+    setEditing((p) => ({ ...p, [qi]: !p[qi] }));
+  };
+
+  /** 汇总每题的选择 + 自定义输入 */
+  const buildAnswer = (): string[] => {
+    const out: string[] = [];
+    questions.forEach((q, qi) => {
+      const opts = selected[qi] ?? [];
+      const custom = (customs[qi] ?? '').trim();
+      const val = [...opts, ...(custom ? [custom] : [])];
+      if (val.length) {
+        out.push(`${q.question}：${val.join('、')}`);
+      }
+    });
+    return out;
+  };
+
+  const picked = buildAnswer();
+  const answeredCount = picked.length;
 
   return (
     <>
@@ -56,36 +82,93 @@ export default function QuestionCard({
 
       {questions.length > 0 && (
         <div className="qcard">
-          {questions.map((q, qi) => (
-            <div className="q" key={q.id ?? qi}>
-              <div className="q-title">
-                {qi + 1}. {q.question}
+          {questions.map((q, qi) => {
+            const opts = q.options ?? [];
+            const cur = selected[qi] ?? [];
+            const isEditing = editing[qi];
+            return (
+              <div className="q" key={q.id ?? qi} data-answered={cur.length > 0 || (customs[qi] ?? '').trim() ? 'y' : 'n'}>
+                <div className="q-title">
+                  {qi + 1}. {q.question}
+                </div>
+                {q.why && <div className="q-why">为什么问：{q.why}</div>}
+                {q.plain && <div className="q-plain">💡 {q.plain}</div>}
+
+                <div className="q-opts">
+                  {opts.map((o) => {
+                    const on = cur.includes(o);
+                    return (
+                      <button
+                        key={o}
+                        className={`opt ${on ? 'on' : ''}`}
+                        onClick={() => toggle(qi, o)}
+                      >
+                        {on ? '✓ ' : ''}{o}
+                      </button>
+                    );
+                  })}
+
+                  {/* 第四个选项：始终可见，点了才展开输入框 */}
+                  <button
+                    className={`opt opt-custom ${isEditing ? 'on' : ''}`}
+                    onClick={() => toggleEdit(qi)}
+                  >
+                    {isEditing ? '收起' : '✎ 自己填'}
+                  </button>
+                </div>
+
+                {(isEditing || (customs[qi] ?? '').trim()) && (
+                  <input
+                    className="q-custom-input"
+                    autoFocus={isEditing}
+                    value={customs[qi] ?? ''}
+                    placeholder="直接写出你的答案，可以写得具体点"
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setCustoms((prev) => ({ ...prev, [qi]: v }));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        if (picked.length) onSend(picked.join('；'));
+                      }
+                    }}
+                  />
+                )}
               </div>
-              {q.why && <div className="q-why">为什么问：{q.why}</div>}
-              {q.plain && <div className="q-plain">💡 {q.plain}</div>}
-              <div className="q-opts">
-                {(q.options ?? []).map((o) => {
-                  const on = (selected[qi] ?? []).includes(o);
-                  return (
-                    <button
-                      key={o}
-                      className={`opt ${on ? 'on' : ''}`}
-                      onClick={() => toggle(qi, o)}
-                    >
-                      {o}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
-      {picked.length > 0 && (
-        <div className="action-row">
-          <button className="btn primary tiny" onClick={() => onSend(picked.join('；'))}>
-            发送已选 {picked.length} 项
+      {/* ===== 提交区：固定在卡片底部，始终可见 ===== */}
+      {questions.length > 0 && (
+        <div className="qsubmit">
+          <div className="qsubmit-info">
+            {answeredCount === 0 ? (
+              <span className="qs-hint">
+                从上面选项中点选，或点「✎ 自己填」直接写答案
+              </span>
+            ) : (
+              <span className="qs-count">
+                已回答 <b>{answeredCount}</b> / {questions.length} 题
+                {answeredCount < questions.length && (
+                  <span className="qs-rest">
+                    ，还可回答 {questions.length - answeredCount} 题
+                  </span>
+                )}
+              </span>
+            )}
+          </div>
+          <button
+            className="btn primary qsubmit-btn"
+            disabled={answeredCount === 0}
+            onClick={() => {
+              if (picked.length) onSend(picked.join('；'));
+            }}
+          >
+            {answeredCount === 0 ? '请先选择或填写' : `提交 ${answeredCount} 个回答`}
+            {answeredCount > 0 && <span className="qs-enter">↵</span>}
           </button>
         </div>
       )}

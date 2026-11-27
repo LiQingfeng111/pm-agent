@@ -13,6 +13,8 @@ interface Props {
 export default function MessageBubble({ msg, onAction, onTab, onSend, onRedirect }: Props) {
   const isUser = msg.role === 'user';
   const [selected, setSelected] = useState<Record<number, string[]>>({});
+  // 每题的自由文本输入
+  const [customs, setCustoms] = useState<Record<number, string>>({});
 
   if (isUser) {
     return (
@@ -34,6 +36,8 @@ export default function MessageBubble({ msg, onAction, onTab, onSend, onRedirect
             payload={msg.payload}
             selected={selected}
             setSelected={setSelected}
+            customs={customs}
+            setCustoms={setCustoms}
             onSend={onSend}
             onAction={onAction}
             onRedirect={onRedirect}

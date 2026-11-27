@@ -1,0 +1,13 @@
+# 运行环境
+fastapi>=0.100
+uvicorn[standard]>=0.23
+httpx>=0.24
+python-dotenv>=1.0
+psycopg[binary,pool]>=3.1
+
+# 可选：语义检索（不装则自动退回关键词模式）
+# torch>=2.0
+# transformers>=4.30
+
+# 开发
+# pytest>=7.0

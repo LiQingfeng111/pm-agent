@@ -1,105 +1,306 @@
 # PM Agent · 产品经理智能体
 
-一个本地运行的 AI 产品经理。你把模糊的产品想法说给它，它会像产品经理一样追问细节，然后交付 PRD、工作流图、技术选型和可执行的落地任务包。
+[![Python](https://img.shields.io/badge/python-3.10+-blue)](https://www.python.org/)
+[![React](https://img.shields.io/badge/react-18-61dafb)](https://react.dev/)
+[![PostgreSQL](https://img.shields.io/badge/postgresql-16-336791)](https://www.postgresql.org/)
+[![pgvector](https://img.shields.io/badge/pgvector-0.8-4a90d9)](https://github.com/pgvector/pgvector)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**它解决的问题**：从「我想做个 AI 客服」到「一份研发能直接开工的方案」，中间通常要经历需求澄清、写 PRD、架构设计、技术选型、任务拆解五个环节，耗时几天到几周。这个工具把这段过程压缩到一次对话里。
+> 一个**对话驱动**的产品经理智能体：追问澄清 → PRD → 工作流与选型 → 对齐 → 落地任务包。
 
-![首页](docs/images/01-home.jpg)
+不是"让大模型写 PRD"。核心区别在于：**阶段切换、上下文组装、一致性校验全由代码控制，模型只负责每个阶段的措辞。**
 
----
-
-## 目录
-
-- [它能做什么](#它能做什么)
-- [界面预览](#界面预览)
-- [快速开始](#快速开始)
-- [配置说明](#配置说明)
-- [工作原理](#工作原理)
-- [HTTP API](#http-api)
-- [项目结构](#项目结构)
-- [已知限制](#已知限制)
-- [常见问题](#常见问题)
-
-> **想看完整的架构与 Agent Loop？** 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，
-> 内含主流程图（Mermaid）、4 个循环的退出条件、19 条自检规则、各环节技术选型与失败降级策略。
+**跑起来后打开** → http://127.0.0.1:8765
+详见 [快速开始](#快速开始)。
 
 ---
 
-## 它能做什么
+## 界面一览
 
-### 五阶段工作流
+<table>
+<tr>
+<td width="50%">
 
-工具把产品从想法到落地拆成五个阶段，每个阶段的产出物都能直接拿走用。
+**① 首页 · 对话即入口**
 
-| 阶段 | 产出 | 说明 |
+没有欢迎页堆砌。打开就是输入框，说一句话就开始澄清。
+下面列出 6 个常见场景，点一下直接进入。
+
+![首页：左侧历史列表 + 中间标题与输入框](docs/images/01-home.jpg)
+
+</td>
+<td width="50%">
+
+**② 需求澄清**
+
+每轮最多 3 个问题，每个问题带「为什么这么问」和术语的直白解释。
+右侧同步显示已确认的 8 个维度，看着它从 0% 涨到 74%。
+
+![需求澄清：追问卡 + 选项 + 槽位表 + 右侧 PRD](docs/images/02-discovery.jpg)
+
+</td>
+</tr>
+<tr>
+<td>
+
+**③ 工作流图**
+
+左侧泳道按「入口层 / 编排层 / 能力层 / 数据层」分层，
+节点可点击查看职责。下方是分期计划，再往下是联网检索到的真实 GitHub 仓库。
+
+![工作流图：泳道分层 + 分期计划 + 参考来源](docs/images/03-workflow.jpg)
+
+</td>
+<td>
+
+**④ 技术选型**
+
+每层给 3 个候选，标注贴合度分数、选择理由和代价。
+点选即可替换，保存后同步回对话。
+
+![技术选型：3 候选对比 + 贴合度 + 代价说明](docs/images/04-stack.jpg)
+
+</td>
+</tr>
+<tr>
+<td>
+
+**⑤ PRD 文档**
+
+15 个字段的结构化文档，支持历史版本切换和导出 Markdown。
+
+![PRD 文档：版本切换 + 结构化章节](docs/images/05-prd.jpg)
+
+</td>
+<td>
+
+**⑥ 落地任务包**
+
+里程碑按周切分，任务带角色、人天、前置依赖，
+附接口契约和可跑的代码骨架。
+
+![落地包：里程碑表 + 任务拆解表](docs/images/06-exec.jpg)
+
+</td>
+</tr>
+<tr>
+<td>
+
+**⑦ 交付文件**
+
+所有产出自动落盘为 Markdown 和代码文件，可直接下载。
+
+![交付文件列表](docs/images/07-files.jpg)
+
+</td>
+<td>
+
+**⑧ 架构页 · 内置流程审查**
+
+不用翻文档。界面上直接看主流程图、4 个循环的退出条件、
+技术栈选型理由、16 条自检规则。
+
+![架构页：主流程图 + 图例 + 实时状态](docs/images/08-arch-flow.jpg)
+
+</td>
+</tr>
+</table>
+
+---
+
+## 架构总览
+
+### 一张图看完整个系统
+
+![架构图：用户 → FastAPI（SSE 流式）→ 五阶段状态机（编排层）→ 能力层（LLM + 检索）→ 质量保障（规则 16 条 + 交叉评审）→ 存储（PostgreSQL + pgvector）→ 产出（PRD / 方案 / 落地包 / 代码）。实线是流程流转，虚线是数据依赖，菱形是判定点](docs/images/architecture.png)
+
+> 下面还有 Mermaid 版本（GitHub 上会渲染成可交互的图）。
+> 完整说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+```mermaid
+flowchart LR
+    subgraph L1["入口"]
+        direction TB
+        U["用户输入<br/>一句话想法"]
+        API["FastAPI<br/>POST /turn"]
+        U --> API
+    end
+
+    subgraph L2["编排 · 五阶段状态机"]
+        direction TB
+        R{"当前<br/>stage?"}
+        S1["① 澄清<br/>8 维槽位"]
+        S2["② PRD<br/>15 字段"]
+        S3["③ 方案<br/>图 + 选型"]
+        S4["④ 对齐<br/>确认/改"]
+        S5["⑤ 落地包<br/>任务+接口+代码"]
+        R -->|discovery| S1
+        R -->|prd| S2
+        R -->|blueprint| S3
+        R -->|aligned| S4
+        R -->|done| S5
+        S1 -->|ready| S2
+        S2 -->|认可| S3
+        S3 --> S4
+        S4 -->|aligned| S5
+        S5 -->|要改| S3
+    end
+
+    subgraph L3["能力层 · 按阶段调用"]
+        direction TB
+        C1["LLM 分析需求<br/>+ 生成追问"]
+        C2["检索行业基准<br/>+ LLM 生成 PRD"]
+        C3["向量复用 + 网页 + GitHub<br/>LLM-1 画图 / LLM-2 选型"]
+        C4["LLM 判断用户在<br/>认可还是要改"]
+        C5["LLM-1 任务拆解<br/>LLM-2 接口+代码"]
+        C1 --> C2 --> C3 --> C4 --> C5
+    end
+
+    subgraph L4["质量保障 · 落地阶段专属"]
+        direction TB
+        V1{"规则自检<br/>16 条"}
+        V2["LLM-3 带问题重生成<br/>最多 2 轮"]
+        V3["LLM-4 交叉评审<br/>查语义矛盾"]
+        V1 -->|有阻塞| V2
+        V2 -->|重检| V1
+        V1 -->|通过| V3
+    end
+
+    subgraph L5["存储 · PostgreSQL 16"]
+        direction TB
+        P1["projects / messages<br/>versions"]
+        P2["memories<br/>长期记忆"]
+        P3["search_cache / search_hits<br/>检索缓存"]
+        P4["pgvector 1024 维<br/>3 张向量表"]
+    end
+
+    subgraph L6["产出"]
+        direction TB
+        O1["PRD.md"]
+        O2["方案与选型.md"]
+        O3["落地包.md"]
+        O4["代码骨架"]
+    end
+
+    API --> R
+    S1 -.-> C1
+    S2 -.-> C2
+    S3 -.-> C3
+    S4 -.-> C4
+    S5 -.-> C5
+    C2 -.->|读基准| P3
+    C3 -.->|语义复用| P4
+    C5 --> V1
+    V3 --> O1
+    V3 --> O2
+    V3 --> O3
+    V3 --> O4
+
+    S1 -.->|读写| P1
+    S1 -.->|存约束| P2
+```
+
+### 每一部分用什么技术
+
+| 环节 | 技术 | 为什么选它 | 失败时怎么办 |
+| --- | --- | --- | --- |
+| 前端 | React 18 + TypeScript + Vite | 状态流清晰；类型与后端 schema 对齐 | 构建产物在 `web/`，FastAPI 直接托管 |
+| 接口层 | FastAPI + SSE | 原生异步；SSE 比 WebSocket 简单够用 | 断线后前端可重新拉 `/api/projects/{id}` |
+| 模型调用 | OpenAI 兼容协议 | 换服务商只改 `.env` 三行 | 主模型失败切备用，都失败则报错给用户 |
+| JSON 约束 | `response_format` + 自研解析器 | 部分网关不支持 json_mode | 解析器能修复截断、剥离围栏、找平衡括号 |
+| 存储 | PostgreSQL 16 | 需要 JSONB + 全文索引 + 向量索引三者同时存在 | 连接失败则服务不可用（无降级） |
+| 中文检索 | pg_trgm + GIN | PG 自带分词不含中文 | 退回 `ILIKE` 子串匹配 |
+| 向量检索 | pgvector + HNSW | 需要语义找历史记忆与资料 | 扩展缺失则关闭语义，退回关键词 |
+| 向量化 | bge-m3（本地） | 网关无 `/v1/embeddings` 接口 | 模型加载失败则关闭语义检索 |
+| 网页检索 | 360 → Bing → DDG | 360 中文相关度最好，逐级降级 | 全失败不阻塞，方案改为纯经验判断 |
+| 仓库检索 | GitHub REST API | 搜索引擎几乎不返回 GitHub | 限流则冷却 60 分钟 |
+| 规则自检 | 纯 Python（16 条） | 确定性，同输入必同输出，可进 CI | 检查本身出错则跳过 |
+| 语义匹配 | bge-m3 + 余弦相似度 | 功能名与接口路径字符串对不上 | 向量不可用则退回字符串匹配 |
+| 交叉评审 | 独立 LLM 调用 | 查规则查不出的语义矛盾 | 失败则不返回评审结果，不阻塞 |
+
+### Agent Loop 怎么写（核心）
+
+四个循环，分布在特定位置。改造时要注意每个循环的退出条件，否则容易无限重试。
+
+**循环 1：澄清 ↔ 追问（用户驱动）**
+
+```python
+# app/engine.py · stage_discovery
+while not ready_for_prd:
+    分析槽位()          # 8 个维度，看哪些还空着
+    生成最多 3 个追问()  # 每题带选项 + 术语解释
+    # ← 阻塞在这里，等用户回答
+    更新槽位()
+# 退出条件：8 个维度里 ≥6 个有明确答案
+# 风险：用户一直含糊 → 永远出不了 PRD
+# 缓解：界面有「直接生成 PRD」按钮，允许强制跳过
+```
+
+**循环 2：PRD 迭代（用户驱动，不自动循环）**
+
+```python
+# 每次迭代都要用户确认，避免模型自作主张
+while pending_changes:
+    重新生成_PRD()
+    自检()
+    存为新版本()        # v1 → v2 → v3，可回看
+```
+
+**循环 3：落地包自检重试（自动，最多 2 轮）**
+
+```python
+# app/engine.py · stage_execute
+for attempt in range(2):
+    plan, code = 生成落地包()
+    report = 规则自检()          # 16 条，确定性
+    if report.ok():
+        break                    # 通过，继续交叉评审
+    plan, code = 带问题重新生成(report.errors)
+# 退出条件：report.ok() 或达到 2 轮上限
+# 风险：模型反复犯同样的错 → 死循环
+# 缓解：硬上限 2 轮；第二轮仍失败则保留结果并标注剩余问题
+```
+
+**循环 4：LLM 调用内部重试（底层，最多 3 次）**
+
+```python
+# app/llm.py · chat_json
+for attempt in range(retries + 1):
+    try:
+        raw = 调用模型()
+        if finish_reason == "length":
+            token_budget *= 2       # 关键是翻倍重试，不是原样重试
+            raise 截断
+        return 解析(raw)
+    except 解析失败 or 网络错误:
+        if attempt < retries:
+            sleep(0.5 * (attempt + 1))   # 退避
+            continue
+        raise
+# 模型回退：主模型失败后切 PM_LLM_FALLBACK_MODEL
+```
+
+### 质量怎么保证
+
+这是本项目区别于"让大模型直接写 PRD"的地方。
+
+| 机制 | 实现 | 作用 |
 | --- | --- | --- |
-| 1. 需求澄清 | 8 维需求画像 | 每轮最多问 3 个选择题，每个术语都带括号解释 |
-| 2. PRD | 结构化产品需求文档 | 背景、问题陈述、目标用户、MVP 功能、Agent 设计、数据契约、指标、风险 |
-| 3. 方案设计 | 泳道工作流图 + 技术选型对比 | 先联网调研同类产品，再给每层 2-3 个候选并标注贴合度 |
-| 4. 对齐 | 可执行的技术栈 | 用户可以直接说「前端用 Vue」，会覆盖页面上的勾选 |
-| 5. 落地 | 任务包 | 里程碑、任务拆解（角色/人天/依赖）、接口契约、代码骨架、验收清单 |
+| **分层上下文** | `app/context.py` | 落地阶段必传数据契约与非目标，避免接口与实体对不上 |
+| **全量历史** | `context.full_history()` | 每个阶段都能看到完整对话，不再丢失用户约束 |
+| **规则自检** | `app/verify.py`（16 条） | 确定性检查，同输入必同输出，可进 CI |
+| **语义匹配** | bge-m3 + pgvector | 功能名「术语表管理」能对上接口 `/api/glossaries` |
+| **自动修正** | `EXEC_FIX_SYSTEM` | 自检发现阻塞项时，带问题重生成一次 |
+| **交叉评审** | `app/review.py` | 独立模型查指标冲突、架构不匹配等语义问题 |
 
-### 三个关键设计
-
-**提问不带黑话**
-
-每个问题都解释「为什么要问这个」，每个专业术语都带括号说明。例如：
-
-> 你现在是怎么翻的？注意是「慢，术语前后不统一」，还是「格式每次都要手工修」，三种问题的解法完全不同。
->
-> 💡 术语表就是一张「英文词 → 规定中文译法」的对照清单。有它，机器照着翻就不会一个词翻出三种说法。
-
-**换话题不会丢需求**
-
-对话进行到一半突然说「其实我想做工单分诊」，工具会停下来问你是「换方向」还是「在原需求上补充」，而不是静默把前面的需求覆盖掉。除了提示词约束，还会用向量相似度做二次校验。
-
-**口头拍板会真的生效**
-
-你说「前端就用 Vue 3」，它会覆盖页面上原本勾选的 React，并在回复里明确告诉你改了什么。不需要手动去点选型面板。
-
----
-
-## 界面预览
-
-### 需求澄清
-
-左边是追问卡（含「为什么问」和术语解释）和需求清晰度槽位表，右边同步显示产出。问和答的每一轮都会更新右侧内容。
-
-![需求澄清](docs/images/02-discovery.jpg)
-
-### 工作流图与技术选型
-
-左侧泳道按「入口层 / 编排层 / 能力层 / 数据层」分层，节点可点击查看具体职责。下方是分期计划。再往下是联网检索到的真实 GitHub 仓库，带 star 数和更新时间。
-
-![工作流图](docs/images/03-workflow.jpg)
-
-每层技术给 3 个候选，标注贴合度分数（0-100）、选择理由和代价。点选即可替换，保存后会同步回对话。
-
-![技术选型](docs/images/04-stack.jpg)
-
-### PRD 文档
-
-结构化输出，支持历史版本切换（v1/v2/v3…）和导出 Markdown。
-
-![PRD](docs/images/05-prd.jpg)
-
-### 落地任务包
-
-里程碑按周切分，任务拆解带角色、人天估算和前置依赖，可直接导入项目管理工具。
-
-![落地包](docs/images/06-exec.jpg)
-
-### 交付文件
-
-所有产出自动落盘为 Markdown 和代码文件，可直接下载使用。
-
-![交付文件](docs/images/07-files.jpg)
+**实测效果**：改造前生成的落地包平均有 2-4 处阻塞（P0 功能无对应接口/任务），
+改造后为 0 处，且任务数从 14 增至 16、接口数从 8 增至 10 —— 补的是真缺的部分。
 
 ---
 
 ## 快速开始
 
-### 前置要求
+### 前置
 
 | 依赖 | 版本 | 是否必需 |
 | --- | --- | --- |
@@ -109,183 +310,154 @@
 | Node.js | 18+ | 仅前端开发需要 |
 | 大模型 API | 任意 OpenAI 兼容网关 | 必需 |
 
-### 最简启动（Docker）
+### 三行命令
 
 ```bash
-# 1. 启动 PostgreSQL（已自带 pgvector）
-docker run -d --name pm-pg -p 5433:5432 \
-  -e POSTGRES_PASSWORD=你的密码 \
-  pgvector/pgvector:pg16
-
-# 2. 安装 Python 依赖
+# 1. 装依赖
 pip install fastapi "uvicorn[standard]" httpx python-dotenv "psycopg[binary,pool]"
 
-# 3. 配置
+# 2. 配环境（至少要填 PM_LLM_API_KEY 和 PM_PG_PASSWORD）
 cp .env.example .env
-# 编辑 .env，至少填 PM_LLM_API_KEY 和 PM_PG_PASSWORD
 
-# 4. 构建前端（首次或修改前端后）
-cd webapp && npm install && npm run build && cd ..
-
-# 5. 启动
+# 3. 启动
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 ```
 
-打开 http://127.0.0.1:8765
+### 起来之后打开哪个地址 ← **看这里**
 
-### 前端开发模式
+```
+http://127.0.0.1:8765
+```
+
+前端已构建好放在 `web/`，后端直接托管，**不需要单独起前端服务**。
+
+只有改了前端代码后才需要：
 
 ```bash
-cd webapp
-npm run dev      # 5173 端口，热更新，API 代理到 8765
+cd webapp && npm install && npm run build   # 产物输出到 ../web
 ```
 
-### Windows 一键脚本
+### 启动过程中会发生什么
 
-```powershell
-.\scripts\start.ps1        # 自动检查图形界面 + 数据库 + 后端
-.\scripts\dev-web.ps1      # 前端热更新
-```
+1. 读取 `.env`，缺 `PM_LLM_API_KEY` 会在日志里警告
+2. 连接 PostgreSQL，自动建 9 张表（6 业务 + 3 向量）
+3. 尝试加载 pgvector，失败则关闭语义检索（不影响主流程）
+4. 首次调用模型时才加载 bge-m3（约 4 秒，2.2GB）
+
+### 遇到问题
+
+| 现象 | 原因 | 解决 |
+| --- | --- | --- |
+| `ModuleNotFoundError: No module named 'app'` | 不在项目根目录 | `cd` 到有 `app/` 的那一层 |
+| `连接数据库失败` | PostgreSQL 没起 | `docker run -d -p 5433:5432 -e POSTGRES_PASSWORD=xxx pgvector/pgvector:pg16` |
+| `LLM=False` | key 无效或网关地址错 | 检查 `.env` 的 `PM_LLM_BASE_URL` 和 `PM_LLM_API_KEY` |
+| 回应很慢 / 卡住 | 模型网关超时 | 换模型，或调大 `PM_LLM_TIMEOUT` |
+| 中文显示成方块 | 字体缺失 | 装思源黑体或微软雅黑 |
 
 ---
 
-## 配置说明
+## 页面 / 接口清单
 
-完整配置项见 [.env.example](.env.example)，每项都有注释。核心几项：
+### 界面
 
-```ini
-# 大模型（必填）
-PM_LLM_BASE_URL=https://api.deepseek.com/v1
-PM_LLM_API_KEY=sk-xxx
-PM_LLM_MODEL=deepseek-chat
-
-# 数据库（必填）
-PM_PG_HOST=127.0.0.1
-PM_PG_PORT=5433
-PM_PG_PASSWORD=your-password
-```
-
-### 支持哪些模型服务商
-
-只要兼容 OpenAI 协议即可。常见地址：
-
-| 服务商 | BASE_URL |
+| 位置 | 内容 |
 | --- | --- |
-| DeepSeek | `https://api.deepseek.com/v1` |
-| 阿里通义 | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
-| 月之暗面 | `https://api.moonshot.cn/v1` |
-| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` |
-| OpenRouter | `https://openrouter.ai/api/v1` |
-| 本地 Ollama | `http://127.0.0.1:11434/v1` |
-| 本地 vLLM | `http://127.0.0.1:8000/v1` |
+| 左侧栏 | 对话历史（按更新时间倒序），可删除 |
+| 中间 | 对话流：追问卡、PRD 卡、方案卡、落地包卡、检索结果 |
+| 右侧 · 工作流 | 泳道流程图 + 分期计划 + 参考来源 |
+| 右侧 · 选型 | 每层候选对比，可点选替换 |
+| 右侧 · PRD | 结构化文档，版本切换，导出 Markdown |
+| 右侧 · 落地包 | 里程碑 + 任务 + 接口 + 代码骨架 |
+| 右侧 · 文件 | 已落盘的 Markdown 与代码 |
+| 右侧 · 架构 | 流程图 + 循环说明 + 技术栈 + 自检规则 |
 
-### 语义检索可以关闭
-
-默认会在本地加载 `bge-m3` 模型（2.2GB）做向量检索。如果不想装 torch 和模型，把下面这项留空即可：
-
-```ini
-PM_EMBED_MODEL=
-```
-
-关闭后自动退回关键词检索，**核心流程（追问 / PRD / 方案 / 落地）完全不受影响**。
-
----
-
-## 工作原理
-
-### 数据流
-
-```
-用户输入
-   ↓
-[澄清] 模型分析 → 8 维槽位 → 判断是否够清晰
-   ↓
-[PRD] 槽位 + 全量历史 + 行业基准 → 结构化需求文档 → 存为 v1
-   ↓
-[方案] 联网检索 + 向量复用 → 泳道图 + 技术选型 → 存为 v1
-   ↓
-[对齐] 判断认可/要改 → 口述选型覆盖
-   ↓
-[落地] 里程碑 + 任务 + 接口 + 代码骨架
-   ↓
-[自检] 19 条规则查硬伤 → 有阻塞则自动带问题重生成
-   ↓
-[评审] 独立模型查语义矛盾 → 落盘为文件
-```
-
-### 质量保障机制
-
-这是本项目区别于"让大模型直接写 PRD"的地方：
-
-| 机制 | 实现 | 作用 |
-| --- | --- | --- |
-| **分层上下文** | `app/context.py` | 落地阶段必传数据契约与非目标，避免接口与实体对不上 |
-| **全量历史** | `context.full_history()` | 每个阶段都能看到完整对话，不再丢失用户约束 |
-| **规则自检** | `app/verify.py`（19 条） | 确定性检查，同输入必同输出，可进 CI |
-| **语义匹配** | bge-m3 + pgvector | 功能名「术语表管理」能对上接口 `/api/glossaries` |
-| **自动修正** | `EXEC_FIX_SYSTEM` | 自检发现阻塞项时，带问题重生成一次 |
-| **交叉评审** | `app/review.py` | 独立模型查指标冲突、架构不匹配等语义问题 |
-
-**实测效果**：改造前生成的落地包平均有 2-4 处阻塞（P0 功能无对应接口/任务），
-改造后为 0 处，且任务数从 14 增至 16、接口数从 8 增至 10 —— 补的是真缺的部分。
-
-### 技术栈
-
-| 层 | 选型 | 理由 |
-| --- | --- | --- |
-| 前端 | React 18 + TypeScript + Vite | 状态流清晰，类型与后端 schema 对齐 |
-| 后端 | FastAPI | 原生异步，SSE 流式输出简单 |
-| 存储 | PostgreSQL 16 | 需要 JSONB、全文索引、向量索引同时存在 |
-| 向量 | pgvector + bge-m3 | 语义检索历史记忆与资料 |
-| 检索 | 360 / Bing / DuckDuckGo | 网页检索，失败自动降级 |
-| 仓库检索 | GitHub API | 技术选型时看真实仓库而非二手文章 |
-
-### 为什么用 PostgreSQL
-
-对话、版本快照、检索缓存、记忆、向量这五类数据都需要索引和并发读写：
-
-- `projects` / `messages` / `versions`：对话与版本
-- `memories`：长期记忆，单独建表以便去重和跨项目检索
-- `search_cache` / `search_hits`：检索结果缓存，避免重复抓取
-- `memory_vectors` / `hit_vectors` / `project_vectors`：pgvector 向量表
-
-中文检索用 `pg_trgm` 的 GIN 索引（PG 自带分词不含中文），向量检索用 HNSW 索引。
-
-### 流式输出
-
-后端用 SSE 推送事件，前端边收边渲染，不需要等整轮生成完：
-
-```
-status  → 当前在做什么（"正在画工作流图…"）
-message → 一条完整消息（追问卡 / PRD / 方案 / 落地包）
-state   → 项目状态变更（阶段、完成度）
-note    → 提示与快捷操作
-files   → 已落盘的文件列表
-error   → 错误
-```
-
----
-
-## HTTP API
+### 主要接口
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 模型 / 数据库 / 检索 / 向量 四项连通性 |
-| GET | `/api/stats` | 项目数、消息数、向量条数等概览 |
+| GET | `/api/health` | 模型 / 数据库 / 检索 / 向量四项连通性 |
 | GET | `/api/projects` | 项目列表 |
 | POST | `/api/projects` | 新建项目 |
-| GET | `/api/projects/{id}` | 项目详情（含全部消息与版本） |
 | POST | `/api/projects/{id}/turn` | **对话流（SSE）** |
 | POST | `/api/projects/{id}/redirect` | 换方向，重置澄清 |
-| PUT | `/api/projects/{id}/stack` | 保存技术选型 |
-| GET | `/api/projects/{id}/version/{kind}/{v}` | 取历史版本 |
+| PUT | `/api/projects/{id}/stack` | 保存选型 |
 | GET | `/api/projects/{id}/export/{kind}` | 导出 Markdown |
-| GET | `/api/projects/{id}/files` | 列出落盘文件 |
-| GET | `/api/search/semantic?q=` | 语义检索记忆与历史资料 |
-| GET | `/api/memories?q=` | 跨项目检索长期记忆 |
+| GET | `/api/architecture` | 架构文档 + 运行时数据 |
+| GET | `/api/search/semantic?q=` | 语义检索记忆与资料 |
 | POST | `/api/vectors/reindex` | 重建向量索引 |
 
-`turn` 的 `action` 参数：`auto`（按阶段自动路由）、`gen_prd`、`gen_blueprint`、`execute`、`research`。
+---
+
+## 设计上几个关键决定
+
+### 1. 上下文分层，不是全塞
+
+落地阶段只收到 PRD 的部分字段，但**哪些字段必须全量传**是精心选的：
+
+```python
+# app/context.py · prd_for_exec
+{
+    "non_goals":     全量,   # 决定"不做什么"，漏了会生成多余功能
+    "data_contract": 全量,   # 实体定义，漏了接口字段对不上
+    "workflows":     全量,   # 端到端流程，漏了接口覆盖不全
+    "mvp_features":  只 P0/P1，描述截断 120 字,  # 细节在契约里
+}
+```
+
+**改造前只传了 4 个字段（不含契约和非目标），接口和实体对不上就是这么来的。**
+
+同时有 token 预算控制（18K 字符），超了从低优先级开始丢。
+
+### 2. 语义匹配的阈值是实测标定的
+
+规则自检需要判断「P0 功能在接口里有没有覆盖」。字符串匹配不行 ——
+「术语表管理」和 `POST /api/glossaries` 一个字都对不上。
+
+改用向量余弦相似度后，实测了正负例分布：
+
+```
+正例（真对应）  0.653 ~ 0.799
+负例（不该对应）0.418 ~ 0.565
+────────────────────────────
+取 0.60 作为分界
+```
+
+这个阈值不是拍脑袋，是量出来的。
+
+### 3. 全量历史的预算控制
+
+历史全量传，但总长超 30K 字符时：
+- **永远保留**第一条（用户原始需求）
+- **永远保留**最后 3 条（当前状态）
+- 中间从近到远填充，装不下的省略并标注「中间省略 N 条」
+
+不筛选内容，只控长度 —— 因为筛选会丢掉「我们是给客服用的」这种关键上下文。
+
+### 4. 自检用规则，不用模型
+
+`app/verify.py` 是纯 Python，16 条规则，零模型依赖。
+
+好处：
+- 同输入必同输出，可进 CI
+- 每条问题能精确指向位置
+- 不会产生幻觉
+
+模型能干的事放在 `app/review.py`（交叉评审），只作提示不阻塞交付。
+
+### 5. 架构图不用 mermaid 渲染
+
+前端架构页试过引入 mermaid 10，产物体积从 216KB 涨到 **3.5MB**：
+
+```
+flowchart-elk-definition   1416 KB
+mindmap-definition          538 KB
+katex                       255 KB
+mermaid.core                246 KB
+...还有 gantt/pie/gitGraph 等十几种用不到的
+```
+
+而界面只需要 2 张固定的图。改用手绘 SVG 后体积回到 216KB。
+Mermaid 源码仍保留在 `docs/ARCHITECTURE.md`，GitHub 和 VS Code 可直接预览。
 
 ---
 
@@ -294,69 +466,34 @@ error   → 错误
 ```
 pm-agent/
 ├─ app/                    后端
-│  ├─ config.py            配置（支持 .env / 环境变量）
-│  ├─ store_pg.py          PostgreSQL 存储层（业务表 + 向量表）
-│  ├─ engine.py            五阶段状态机，输出事件流
+│  ├─ config.py            配置（.env / 环境变量）
+│  ├─ context.py           分层上下文组装（关键：决定每个阶段看到什么）
+│  ├─ store_pg.py          PostgreSQL 存储层（6 业务表 + 3 向量表）
+│  ├─ engine.py            五阶段状态机，输出 SSE 事件流
 │  ├─ prompts.py           全部提示词与 JSON 契约
 │  ├─ llm.py               模型客户端（JSON 约束 / 截断修复 / 回退）
-│  ├─ search.py            多引擎网页检索 + PG 缓存
+│  ├─ verify.py            规则自检（16 条，纯 Python）
+│  ├─ review.py            交叉评审（独立模型）
+│  ├─ search.py            多引擎检索 + 向量复用
 │  ├─ github.py            GitHub API 检索
 │  ├─ embed.py             本地向量化（bge-m3）
-│  ├─ vector_service.py    语义检索服务
+│  ├─ vector_service.py    语义检索与匹配
 │  └─ main.py              FastAPI 路由 + SSE
 ├─ webapp/                 前端源码（React + TS）
 │  └─ src/
 │     ├─ App.tsx           三栏布局与编排
 │     ├─ useSession.ts     会话状态 + SSE 消费
 │     ├─ api.ts            接口封装与流式解析
-│     ├─ types.ts          与后端对齐的类型定义
-│     └─ components/       10 个组件
-├─ web/                    前端构建产物（后端直接托管）
+│     ├─ types.ts          与后端对齐的类型
+│     └─ components/       13 个组件
+├─ web/                    前端构建产物（后端托管）
 ├─ desktop/                Electron 桌面版
-├─ docs/images/            README 截图
-├─ scripts/                启动、测试、截图工具
-├─ data/projects/<id>/     产出的 Markdown 与代码文件
-└─ .env.example            配置模板
+├─ docs/
+│  ├─ ARCHITECTURE.md      架构与 Agent Loop 完整说明
+│  └─ images/              README 截图
+├─ scripts/                启动、测试、截图、图表生成
+└─ data/projects/<id>/     产出的 Markdown 与代码
 ```
-
----
-
-## 已知限制
-
-**这是个人工具，不是生产级产品。**
-
-| 限制 | 说明 |
-| --- | --- |
-| 无鉴权 | 任何能访问端口的人都能读写所有项目 |
-| 无多用户隔离 | 所有对话在同一数据池 |
-| 单机运行 | 未做并发优化，不适合多人同时使用 |
-| 网页检索依赖 HTML 解析 | 搜索引擎改版会导致失效，会自动降级但可能返回空 |
-| 模型输出长度限制 | 推理型模型 token 预算过小会导致正文为空，代码里设了下限保护 |
-| 向量模型 2.2GB | 完全为了语义检索；关闭后功能不受影响但会失去记忆语义召回 |
-
----
-
-## 常见问题
-
-**Q：必须用 PostgreSQL 吗？SQLite 不行吗？**
-
-不行。需要同时用到 JSONB、trigram 全文索引和 HNSW 向量索引，SQLite 三者都没有。
-
-**Q：必须装 pgvector 吗？**
-
-不必需。不装的话 `CREATE EXTENSION vector` 会失败，程序自动关闭语义检索，其余功能正常。
-
-**Q：向量模型下载不下来怎么办？**
-
-huggingface.co 在国内常不可达，hf-mirror.com 可能限流。建议从 [ModelScope](https://modelscope.cn/models/BAAI/bge-m3) 下载，然后配置本地路径。
-
-**Q：换模型后向量报错说维度不匹配？**
-
-向量维度由 `app/store_pg.py` 的 `VECTOR_DIM` 决定（默认 1024，对应 bge-m3）。换模型时需要同步改这个值，然后调用 `POST /api/vectors/reindex` 重建。
-
-**Q：一次完整流程要多久？**
-
-实测 2-4 分钟（取决于模型响应速度），产出约 12 节点工作流图、6 层技术选型、14 条任务、8 个接口、3 段代码骨架、8 个落盘文件。
 
 ---
 
@@ -371,14 +508,40 @@ python scripts/test_vector.py
 
 # 端到端：完整跑一遍五阶段
 python scripts/e2e_test.py
+
+# 规则自检
+python scripts/test_verify.py
 ```
 
-前端界面测试需要 Edge 调试端口：
+界面测试需要 Edge 调试端口：
 
 ```bash
 node scripts/capture_screenshots.mjs 9340 <项目ID>   # 重新生成 README 截图
 node scripts/responsive_test.mjs 9340                # 12 个宽度下的布局检查
+node scripts/click_strict.mjs 9340                   # 真实鼠标点击验证
 ```
+
+图表生成：
+
+```bash
+python scripts/draw_architecture.py    # 架构图 PNG
+python scripts/gen_flowchart.py        # ARCHITECTURE.md 的 Mermaid 版本
+```
+
+---
+
+## 已知限制
+
+**这是个人工具，不是生产级产品。**
+
+| 限制 | 说明 |
+| --- | --- |
+| 无鉴权 | 任何能访问端口的人都能读写所有项目 |
+| 无多用户隔离 | 所有对话在同一数据池 |
+| 单机运行 | 未做并发优化，不适合多人同时使用 |
+| 网页检索依赖 HTML 解析 | 搜索引擎改版会导致失效，会自动降级 |
+| 向量模型 2.2GB | 只为语义检索；设 `PM_EMBED_MODEL=` 留空可关闭 |
+| 数字基线需人工确认 | 模型补的指标会标注「建议值，待确认」，需与用户核对 |
 
 ---
 

@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: 后端语法与规则自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi "uvicorn[standard]" httpx python-dotenv "psycopg[binary,pool]"
+
+      - name: 检查所有 Python 文件语法
+        run: |
+          python - <<'PY'
+          import ast, sys
+          from pathlib import Path
+          bad = []
+          for p in Path('app').glob('*.py'):
+              try:
+                  ast.parse(p.read_text(encoding='utf-8'))
+              except SyntaxError as e:
+                  bad.append(f"{p}: {e.msg} (line {e.lineno})")
+          if bad:
+              print('\n'.join(bad))
+              sys.exit(1)
+          print(f'OK: {len(list(Path("app").glob("*.py")))} files')
+          PY
+
+      - name: 模块可导入（不需要数据库）
+        run: |
+          # config 与 context 不依赖外部服务，单独验证
+          python -c "import sys; sys.path.insert(0,'.'); from app import context; print('context ok')"
+          python -c "import sys; sys.path.insert(0,'.'); from app import verify; print('verify ok')"
+
+      - name: 规则自检单测
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, '.')
+          from app import verify
+
+          # 构造一份有明显缺陷的方案，确认自检能抓到
+          prd = {
+              'mvp_features': [
+                  {'name': '登录', 'priority': 'P0'},
+                  {'name': '支付', 'priority': 'P0'},
+              ],
+              'data_contract': [{'entity': '订单（Order）'}],
+              'metrics': [],
+              'non_goals': ['不做社交'],
+          }
+          ex = {
+              # 只覆盖了登录，漏了支付
+              'api_spec': [{'method': 'POST', 'path': '/api/login', 'req': '登录', 'resp': ''}],
+              'tasks': [{'title': '实现登录', 'depends': ''}],
+              'acceptance': [],
+              'file_tree': [],
+              'code_samples': [],
+          }
+          r = verify.check_all(prd, ex)
+          codes = {i.code for i in r.issues}
+          assert 'CON-001' in codes, f'应该报 P0 未覆盖，实际: {codes}'
+          assert not r.ok(), '有阻塞项时 ok() 应为 False'
+          print(f'抓到 {len(r.errors)} 个 error, {len(r.warns)} 个 warn')
+          PY
+
+  frontend:
+    name: 前端类型检查与构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 安装依赖
+        working-directory: webapp
+        run: npm ci || npm install
+
+      - name: TypeScript 检查
+        working-directory: webapp
+        run: npx tsc --noEmit
+
+      - name: 构建
+        working-directory: webapp
+        run: npm run build
+
+      - name: 产物体积检查（不应超过 400KB）
+        run: |
+          SIZE=$(du -sk web | cut -f1)
+          echo "web/ 体积: ${SIZE}KB"
+          if [ "$SIZE" -gt 400 ]; then
+            echo "::error::产物体积 ${SIZE}KB 超过 400KB 上限"
+            exit 1
+          fi
+
+  docs:
+    name: 文档一致性
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: README 引用的图片都存在
+        run: |
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+          md = Path('README.md').read_text(encoding='utf-8')
+          refs = re.findall(r'!\[[^\]]*\]\(([^)]+)\)', md)
+          missing = [r for r in refs if not r.startswith('http') and not Path(r).exists()]
+          if missing:
+              print('缺失的图片：')
+              for m in missing:
+                  print('  ' + m)
+              sys.exit(1)
+          print(f'OK: {len(refs)} 张图片全部存在')
+          PY
+
+      - name: 文档里的规则数与代码一致
+        run: |
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+          src = Path('app/verify.py').read_text(encoding='utf-8')
+          actual = len(set(re.findall(r'"((?:PRD|CON|EXEC)-\d{3})"', src)))
+          doc = Path('docs/ARCHITECTURE.md').read_text(encoding='utf-8')
+          m = re.search(r'共 (\d+) 条', doc)
+          if m and int(m.group(1)) != actual:
+              print(f'::error::文档写 {m.group(1)} 条，代码实际 {actual} 条')
+              sys.exit(1)
+          print(f'OK: 规则数一致（{actual}）')
+          PY

@@ -26,94 +26,92 @@ ROOT = Path(__file__).resolve().parent.parent
 
 MAIN_FLOW = """
 ```mermaid
-flowchart TD
-    %% ============ 入口 ============
-    U([用户输入<br/>一句话想法]) --> API[[FastAPI<br/>POST /api/projects/id/turn]]
-    API --> SSE{SSE 流式响应}
-    SSE -.事件流.-> FE[React 前端<br/>边收边渲染]
+flowchart LR
+    %% 横向分层：左→右是全流程，每列是一个阶段
+    %% 用 LR 而非 TD，是因为阶段之间有回退，纵向布局会把连线绕成一团
 
-    %% ============ 状态路由 ============
-    API --> ROUTE{当前 stage?}
-    ROUTE -->|discovery| S1
-    ROUTE -->|prd| S2
-    ROUTE -->|blueprint| S3
-    ROUTE -->|aligned| S5
-    ROUTE -->|done| S5
-
-    %% ============ 阶段 1：澄清 ============
-    subgraph S1G["① 澄清 Discovery"]
-        S1[读槽位 + 全量历史] --> S1A[[LLM: 分析需求<br/>输出 8 维槽位]]
-        S1A --> S1B{ready_for_prd?}
-        S1B -->|否| S1C[生成最多 3 个追问<br/>每题带选项+术语解释]
-        S1C --> S1D[写回槽位<br/>更新清晰度]
-        S1B -->|是| S1E[提示可以出 PRD]
+    subgraph L1["入口"]
+        direction TB
+        U["用户输入<br/>一句话想法"]
+        API["FastAPI<br/>POST /turn"]
+        U --> API
     end
 
-    S1D --> WAIT([等待用户回答])
-    S1E --> WAIT
-
-    %% ============ 阶段 2：PRD ============
-    subgraph S2G["② PRD 起草"]
-        S2[读槽位 + 全量历史] --> S2R[[联网检索<br/>行业指标基准]]
-        S2R --> S2A[[LLM: 生成 PRD<br/>15 个字段的结构化文档]]
-        S2A --> S2V{规则自检<br/>PRD 完整性}
-        S2V -->|缺优先级/缺测法| S2W[标记待确认]
-        S2V -->|通过| S2OK[存为 vN]
-        S2W --> S2OK
+    subgraph L2["编排 · 五阶段状态机"]
+        direction TB
+        R{"当前<br/>stage?"}
+        S1["① 澄清<br/>8 维槽位"]
+        S2["② PRD<br/>15 字段"]
+        S3["③ 方案<br/>图 + 选型"]
+        S4["④ 对齐<br/>确认/改"]
+        S5["⑤ 落地包<br/>任务+接口+代码"]
+        R -->|discovery| S1
+        R -->|prd| S2
+        R -->|blueprint| S3
+        R -->|aligned| S4
+        R -->|done| S5
+        S1 -->|ready| S2
+        S2 -->|认可| S3
+        S3 --> S4
+        S4 -->|aligned| S5
+        S5 -->|要改| S3
     end
 
-    S2OK --> ALIGN1([用户查看/提修改意见])
-    ALIGN1 -->|要改| S2
-    ALIGN1 -->|可以| S3
-
-    %% ============ 阶段 3：方案 ============
-    subgraph S3G["③ 方案与选型"]
-        S3[读 PRD 全貌] --> S3Q[[LLM: 生成检索关键词]]
-        S3Q --> S3S[[向量检索历史资料<br/>+ 360/Bing/DDG<br/>+ GitHub API]]
-        S3S --> S3G1[[LLM-1: 画泳道工作流图<br/>10-13 节点 + 数据流]]
-        S3G1 --> S3G2[[LLM-2: 技术选型<br/>每层 3 候选 + 贴合度]]
-        S3G2 --> S3M[合并图与选型]
-        S3M --> S3OK[存为 vN]
+    subgraph L3["能力层 · 按阶段调用"]
+        direction TB
+        C1["LLM 分析需求<br/>+ 生成追问"]
+        C2["检索行业基准<br/>+ LLM 生成 PRD"]
+        C3["向量复用 + 网页 + GitHub<br/>LLM-1 画图 / LLM-2 选型"]
+        C4["LLM 判断用户在<br/>认可还是要改"]
+        C5["LLM-1 任务拆解<br/>LLM-2 接口+代码"]
+        C1 --> C2 --> C3 --> C4 --> C5
     end
 
-    S3OK --> ALIGN2([用户查看选型])
-
-    %% ============ 阶段 4：对齐 ============
-    subgraph S4G["④ 对齐"]
-        S4[[LLM: 判断用户意图]]
-        S4 --> S4J{accepted?}
-        S4J -->|认可| S4A[stage=aligned]
-        S4J -->|要改| S4B[回到 ③ 重新生成]
-        S4J -->|点名技术| S4C[覆盖 stack<br/>并回写方案]
+    subgraph L4["质量保障 · 落地阶段专属"]
+        direction TB
+        V1{"规则自检<br/>16 条"}
+        V2["LLM-3 带问题重生成<br/>最多 2 轮"]
+        V3["LLM-4 交叉评审<br/>查语义矛盾"]
+        V1 -->|有阻塞| V2
+        V2 -->|重检| V1
+        V1 -->|通过| V3
     end
 
-    ALIGN2 --> S4
-    S4B --> S3
-    S4C --> S4A
-
-    %% ============ 阶段 5：落地 ============
-    subgraph S5G["⑤ 落地包"]
-        S5[读 PRD 关键字段<br/>契约+非目标+流程+功能] --> S5P[[LLM-1: 里程碑与任务拆解]]
-        S5P --> S5C[[LLM-2: 接口契约 + 代码骨架]]
-        S5C --> S5V{规则自检<br/>19 条规则}
-        S5V -->|有阻塞| S5F[[LLM-3: 带问题修正]]
-        S5F --> S5V2{重新检查}
-        S5V2 -->|仍有阻塞| S5W[标记剩余问题]
-        S5V2 -->|通过| S5R
-        S5V -->|通过| S5R
-        S5W --> S5R[[LLM-4: 交叉评审<br/>查语义矛盾]]
-        S5R --> S5OUT[落盘 Markdown + 代码<br/>stage=done]
+    subgraph L5["存储 · PostgreSQL 16"]
+        direction TB
+        P1["projects / messages<br/>versions"]
+        P2["memories<br/>长期记忆"]
+        P3["search_cache / search_hits<br/>检索缓存"]
+        P4["pgvector 1024 维<br/>3 张向量表"]
     end
 
-    S5OUT --> DONE([交付])
+    subgraph L6["产出"]
+        direction TB
+        O1["PRD.md"]
+        O2["方案与选型.md"]
+        O3["落地包.md"]
+        O4["代码骨架"]
+    end
+
+    API --> R
+    S1 -.-> C1
+    S2 -.-> C2
+    S3 -.-> C3
+    S4 -.-> C4
+    S5 -.-> C5
+    C2 -.->|读基准| P3
+    C3 -.->|语义复用| P4
+    C5 --> V1
+    V3 --> O1
+    V3 --> O2
+    V3 --> O3
+    V3 --> O4
+
+    S1 -.->|读写| P1
+    S1 -.->|存约束| P2
 ```
 
-**图例**：
-- `([...])` 用户交互点
-- `[[...]]` 模型/外部服务调用
-- `{...}` 判定分支
-- `[...]` 内部处理步骤
-- 实线 = 正常流转，虚线 = 数据流
+**图例**：实线 = 流程流转，虚线 = 数据依赖，菱形 = 判定点。
 """
 
 # ---------------------------------------------------------------------------

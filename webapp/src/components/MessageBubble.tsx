@@ -1,4 +1,4 @@
-import { useState } from 'react';
+﻿import { useState } from 'react';
 import type { Action, Message } from '../types';
 import QuestionCard from './QuestionCard';
 
@@ -7,10 +7,11 @@ interface Props {
   onAction: (action: Action, label: string) => void;
   onTab: (tab: string) => void;
   onSend: (text: string) => void;
+  onAnswer: (answers: { slot: string; values: string[] }[], preview: string) => void;
   onRedirect: () => void;
 }
 
-export default function MessageBubble({ msg, onAction, onTab, onSend, onRedirect }: Props) {
+export default function MessageBubble({ msg, onAction, onTab, onSend, onAnswer, onRedirect }: Props) {
   const isUser = msg.role === 'user';
   const [selected, setSelected] = useState<Record<number, string[]>>({});
   // 每题的自由文本输入
@@ -39,6 +40,7 @@ export default function MessageBubble({ msg, onAction, onTab, onSend, onRedirect
             customs={customs}
             setCustoms={setCustoms}
             onSend={onSend}
+            onAnswer={onAnswer}
             onAction={onAction}
             onRedirect={onRedirect}
           />

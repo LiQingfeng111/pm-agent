@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, streamTurn } from './api';
 import type { Action, Message, Project, StreamEvent, VersionMeta } from './types';
 
@@ -42,7 +42,7 @@ export function useSession() {
 
   /** 跑一轮对话，边收边更新 */
   const run = useCallback(
-    async (id: string, text: string, action: Action) => {
+    async (id: string, text: string, action: Action, answers: { slot: string; values: string[] }[] = []) => {
       if (busy) return;
       setBusy(true);
       setError('');
@@ -93,7 +93,7 @@ export function useSession() {
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       try {
-        await streamTurn(id, text, action, onEvent, ctrl.signal);
+        await streamTurn(id, text, action, answers, onEvent, ctrl.signal);
       } catch (e) {
         if ((e as Error).name !== 'AbortError') {
           setError((e as Error).message);

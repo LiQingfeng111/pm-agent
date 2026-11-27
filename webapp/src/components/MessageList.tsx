@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+﻿import { useEffect, useRef } from 'react';
 import type { Action, Message } from '../types';
 import MessageBubble from './MessageBubble';
 
@@ -10,6 +10,7 @@ interface Props {
   onAction: (action: Action, label: string) => void;
   onTab: (tab: string) => void;
   onSend: (text: string) => void;
+  onAnswer: (answers: { slot: string; values: string[] }[], preview: string) => void;
   onRedirect: () => void;
 }
 
@@ -34,6 +35,7 @@ export default function MessageList(p: Props) {
           onAction={p.onAction}
           onTab={p.onTab}
           onSend={p.onSend}
+          onAnswer={p.onAnswer}
           onRedirect={p.onRedirect}
         />
       ))}

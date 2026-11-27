@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   Action,
   HealthInfo,
   Message,
@@ -107,13 +107,14 @@ export async function streamTurn(
   pid: string,
   text: string,
   action: Action,
+  answers: { slot: string; values: string[] }[],
   onEvent: (ev: StreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const resp = await fetch(`/api/projects/${pid}/turn`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, action }),
+    body: JSON.stringify({ text, action, answers }),
     signal,
   });
   if (!resp.ok || !resp.body) throw new Error(`请求失败 ${resp.status}`);

@@ -40,6 +40,10 @@ class TurnRequest(BaseModel):
     text: str = ""
     # auto | gen_prd | gen_blueprint | execute | research
     action: str = "auto"
+    # 结构化答案：用户在追问卡上点选或自己填的内容，形如
+    # [{"slot": "problem", "values": ["每周10-15场", "自定义补充"]}]
+    # 后端直接写回槽位，不再让模型猜归类
+    answers: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class StackUpdate(BaseModel):
@@ -316,7 +320,7 @@ async def turn(pid: str, body: TurnRequest, request: Request) -> StreamingRespon
 
     async def gen():
         try:
-            async for ev in engine.turn(pid, body.text, body.action):
+            async for ev in engine.turn(pid, body.text, body.action, body.answers):
                 if await request.is_disconnected():
                     break
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"

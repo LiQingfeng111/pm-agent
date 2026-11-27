@@ -1,4 +1,4 @@
-import { useState } from 'react';
+﻿import { useState } from 'react';
 import type { Action, Question, Slots } from '../types';
 
 const SLOT_LABELS: Record<string, string> = {
@@ -20,6 +20,8 @@ interface Props {
   customs: Record<number, string>;
   setCustoms: (fn: (prev: Record<number, string>) => Record<number, string>) => void;
   onSend: (text: string) => void;
+  /** 结构化提交：带上 slot，后端直接写回槽位 */
+  onAnswer: (answers: { slot: string; values: string[] }[], preview: string) => void;
   onAction: (action: Action, label: string) => void;
   onRedirect: () => void;
 }
@@ -31,6 +33,7 @@ export default function QuestionCard({
   customs,
   setCustoms,
   onSend,
+  onAnswer,
   onAction,
   onRedirect,
 }: Props) {
@@ -52,22 +55,35 @@ export default function QuestionCard({
     setEditing((p) => ({ ...p, [qi]: !p[qi] }));
   };
 
-  /** 汇总每题的选择 + 自定义输入 */
-  const buildAnswer = (): string[] => {
-    const out: string[] = [];
+  /** 汇总每题的选择 + 自定义输入，带上 slot */
+  const buildAnswers = () => {
+    const out: { slot: string; values: string[] }[] = [];
+    const preview: string[] = [];
     questions.forEach((q, qi) => {
       const opts = selected[qi] ?? [];
       const custom = (customs[qi] ?? '').trim();
-      const val = [...opts, ...(custom ? [custom] : [])];
-      if (val.length) {
-        out.push(`${q.question}：${val.join('、')}`);
-      }
+      const values = [...opts, ...(custom ? [custom] : [])];
+      if (!values.length) return;
+      // slot 由模型给出；缺失时退回用题号，后端会忽略无效 slot
+      const slot = (q as any).slot || '';
+      if (slot) out.push({ slot, values });
+      preview.push(`${q.question}：${values.join('、')}`);
     });
-    return out;
+    return { answers: out, preview };
   };
 
-  const picked = buildAnswer();
-  const answeredCount = picked.length;
+  const { answers, preview } = buildAnswers();
+  const answeredCount = preview.length;
+
+  const submit = () => {
+    if (!answeredCount) return;
+    // 有 slot 走结构化回填；没有就退回纯文本（兼容旧数据）
+    if (answers.length) {
+      onAnswer(answers, preview.join('；'));
+    } else {
+      onSend(preview.join('；'));
+    }
+  };
 
   return (
     <>
@@ -130,7 +146,7 @@ export default function QuestionCard({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey) {
                         e.preventDefault();
-                        if (picked.length) onSend(picked.join('；'));
+                        submit();
                       }
                     }}
                   />
@@ -164,7 +180,7 @@ export default function QuestionCard({
             className="btn primary qsubmit-btn"
             disabled={answeredCount === 0}
             onClick={() => {
-              if (picked.length) onSend(picked.join('；'));
+              submit();
             }}
           >
             {answeredCount === 0 ? '请先选择或填写' : `提交 ${answeredCount} 个回答`}

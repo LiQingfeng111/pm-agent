@@ -84,7 +84,9 @@ class Engine:
 请完成本轮澄清分析。"""
         return await llm.chat_json(prompts.DISCOVERY_SYSTEM, user, temperature=0.3)
 
-    async def stage_discovery(self, pid: str, user_text: str) -> AsyncIterator[dict]:
+    async def stage_discovery(
+        self, pid: str, user_text: str, answers: list[dict] | None = None,
+    ) -> AsyncIterator[dict]:
         p = self._project(pid)
         yield self._ev_status("产品经理正在拆解你的需求…")
 
@@ -130,6 +132,52 @@ class Engine:
         prd = p.get("prd") or {}
         # 话题冲突时保住原槽位，避免被新话题静默覆盖
         if not conflict:
+            # ---- 关键：用户的结构化答案优先，模型不许改写 ----
+            # 模型会在同一轮返回它自己总结的 slots（措辞更"规范"），
+            # 如果直接覆盖，用户原话就被悄悄改掉了 ——
+            # 实测「我们法务组 5 个人」被改成「法务组 5 人」，
+            # 「做成网页，法务上传 PDF」被改成「网页」。
+            # 用户明确选择/填写的内容必须原样保留。
+            model_slots = slots or {}
+            prev_slots = prd.get("_slots") or {}
+            merged = {**prev_slots, **model_slots}
+            # 把这轮传上来的 answers 再盖一次，确保原文不被冲掉
+            for a in (answers or []):
+                if not isinstance(a, dict):
+                    continue
+                s = str(a.get("slot") or "").strip()
+                if not s:
+                    continue
+                vals = a.get("values") or a.get("value") or []
+                if isinstance(vals, str):
+                    vals = [vals]
+                vals = [str(v).strip() for v in vals if str(v).strip()]
+                if not vals:
+                    continue
+                if s in self.LIST_SLOTS:
+                    cur = merged.get(s) or []
+                    if isinstance(cur, str):
+                        cur = [cur] if cur.strip() else []
+                    # 去重：如果模型已用不同措辞表达了同一件事，跳过用户原文
+                    # （实测模型会把「召回率要到 95%」重写成「召回率 ≥95%」，
+                    #  直接追加会让同一指标出现两遍）
+                    def similar(a: str, b: str) -> bool:
+                        la, lb = len(a or ""), len(b or "")
+                        if not la or not lb:
+                            return False
+                        # 短串包含长串，或数字集合高度重合，视为重复
+                        if a in b or b in a:
+                            return True
+                        na = {c for c in a if c.isdigit()}
+                        nb = {c for c in b if c.isdigit()}
+                        return bool(na) and na == nb and min(la, lb) / max(la, lb) > 0.4
+
+                    keep = [v for v in vals
+                            if not any(similar(v, c) for c in cur)]
+                    merged[s] = list(dict.fromkeys([*cur, *keep]))
+                else:
+                    merged[s] = vals[0] if len(vals) == 1 else "；".join(vals)
+            slots = merged
             prd["_slots"] = slots
 
         # ---- 收尾条件校验：不让模型过早放行 ----
@@ -962,15 +1010,100 @@ class Engine:
             files.append(w(f"snippet-{i+1}-{safe.split('/')[-1]}", str(cs["code"])))
         return files
 
+    # ================= 结构化答案回填 =================
+
+    # 槽位类型：列表型 vs 文本型
+    LIST_SLOTS = {"core_actions", "non_goals", "success_metrics"}
+
+    def _apply_answers(self, pid: str, answers: list[dict]) -> list[str]:
+        """把前端传来的结构化回答直接写进需求槽位。
+
+        入参形如：
+            [{"slot": "problem", "values": ["每周10-15场", "自定义补充"]},
+             {"slot": "delivery_form", "values": ["网页，上传录音文件"]}]
+
+        为什么要这么做：
+        原来只把答案拼成「问题：答案」的文字丢给模型，模型得自己判断
+        这句该填到哪个维度。实测它会漏、会放错格子，尤其是用户自己
+        手写的内容。带上 slot 后由代码直接落位，零歧义。
+
+        返回：成功写入的槽位名列表（用于回显给用户确认）
+        """
+        p = self._project(pid)
+        prd = p.get("prd") or {}
+        slots = dict(prd.get("_slots") or {})
+        applied: list[str] = []
+
+        for a in answers:
+            if not isinstance(a, dict):
+                continue
+            slot = str(a.get("slot") or "").strip()
+            if slot not in (
+                "problem", "users", "status_quo", "core_actions",
+                "delivery_form", "success_metrics", "constraints", "non_goals",
+            ):
+                continue
+
+            raw = a.get("values") or a.get("value") or []
+            if isinstance(raw, str):
+                vals = [raw.strip()] if raw.strip() else []
+            elif isinstance(raw, list):
+                vals = [str(v).strip() for v in raw if str(v).strip()]
+            else:
+                vals = []
+            if not vals:
+                continue
+
+            if slot in self.LIST_SLOTS:
+                # 列表型：去重合并
+                cur = slots.get(slot) or []
+                if isinstance(cur, str):
+                    cur = [cur] if cur.strip() else []
+                merged = list(dict.fromkeys([*cur, *vals]))
+                slots[slot] = merged
+            else:
+                # 文本型：新答案覆盖旧值（用户明确选了就以他为准）
+                if len(vals) == 1:
+                    slots[slot] = vals[0]
+                else:
+                    slots[slot] = "；".join(vals)
+            applied.append(slot)
+
+        if applied:
+            prd["_slots"] = slots
+            self.store.update_project(pid, prd_json=prd)
+        return list(dict.fromkeys(applied))
+
     # ================= 入口 =================
 
-    async def turn(self, pid: str, user_text: str, action: str = "auto") -> AsyncIterator[dict]:
+    async def turn(
+        self, pid: str, user_text: str, action: str = "auto",
+        answers: list[dict] | None = None,
+    ) -> AsyncIterator[dict]:
         p = self._project(pid)
         stage = p["stage"]
         user_text = (user_text or "").strip()
 
+        # ---- 结构化答案：直接写回槽位 ----
+        # 用户在追问卡上点选/自己填的内容带 slot 传上来，
+        # 这里按 slot 直接并进需求槽位，不再依赖模型二次归类。
+        # 这样「自己填」的内容一定进对应格子，不会跑到别的维度去。
+        applied: list[str] = []
+        if answers:
+            applied = self._apply_answers(pid, answers)
+            if applied:
+                # 回显给用户，让他确认这些答案落到哪个格子里了
+                yield {
+                    "type": "status",
+                    "text": f"已记录 {len(applied)} 项回答：" + "、".join(applied),
+                }
+
+        # 用户消息只记一条：有结构化答案时，把落位信息并进同一句
         if user_text:
-            self.store.add_message(pid, "user", "text", {"text": user_text}, plain=user_text)
+            plain = user_text
+            if applied:
+                plain = f"{user_text}\n（已写入槽位：{'、'.join(applied)}）"
+            self.store.add_message(pid, "user", "text", {"text": plain}, plain=plain)
 
         if action == "gen_prd":
             async for ev in self.stage_prd(pid, user_text):
@@ -991,7 +1124,7 @@ class Engine:
 
         # auto：按阶段路由
         if stage == "discovery":
-            async for ev in self.stage_discovery(pid, user_text):
+            async for ev in self.stage_discovery(pid, user_text, answers):
                 yield ev
         elif stage == "prd":
             if user_text:

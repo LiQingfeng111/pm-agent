@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+﻿import { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import Health from './components/Health';
 import Composer from './components/Composer';
@@ -104,6 +104,18 @@ export default function App() {
     void s.refresh();
   };
 
+  /** 追问卡的结构化提交：answers 带 slot，后端直接回填槽位 */
+  const onAnswer = async (
+    answers: { slot: string; values: string[] }[],
+    preview: string,
+  ) => {
+    if (!s.pid) return;
+    // text 传一句人能看懂的摘要（用于对话流展示），
+    // answers 才是真正写回槽位的结构化数据
+    await s.run(s.pid, preview, 'auto', answers);
+    void s.refresh();
+  };
+
   const onAction = async (action: Action, label: string) => {
     if (!s.pid) return;
     await s.run(s.pid, '', action);
@@ -173,6 +185,7 @@ export default function App() {
               onAction={onAction}
               onTab={goTab}
               onSend={onSend}
+              onAnswer={onAnswer}
               onRedirect={() => setModal('redirect')}
             />
 

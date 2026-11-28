@@ -30,7 +30,12 @@ def enabled() -> bool:
 
 
 def _clip(v: Any, n: int) -> Any:
-    """截断长文本，但保留结构。"""
+    """截断长文本，但保留结构。
+
+    注意 n 要足够大：审查轨迹时最需要的就是看模型完整输出，
+    截到 4000 字会导致看不到 JSON 结尾，无法判断输出是否合法。
+    实测 PRD 输出有 6000+ 字，截断后完全看不出结构对不对。
+    """
     if isinstance(v, str):
         return v if len(v) <= n else v[:n] + f"…[+{len(v)-n}字]"
     if isinstance(v, list):
@@ -38,6 +43,11 @@ def _clip(v: Any, n: int) -> Any:
     if isinstance(v, dict):
         return {k: _clip(x, n) for k, x in v.items()}
     return v
+
+
+# 单个字段的最大记录长度。够放下完整 prompt 和模型输出，
+# 又不会让轨迹文件大到无法打开。
+MAX_FIELD = 20000
 
 
 class Tracer:
@@ -66,7 +76,7 @@ class Tracer:
             "seq": self.step,
             "t": round(time.time() - self.t0, 3),
             "kind": kind,
-            **{k: _clip(v, 4000) for k, v in fields.items()},
+            **{k: _clip(v, MAX_FIELD) for k, v in fields.items()},
         }
         try:
             with self.path.open("a", encoding="utf-8") as f:

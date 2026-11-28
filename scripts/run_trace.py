@@ -9,6 +9,13 @@ from __future__ import annotations
 import json
 import sys
 import time
+from pathlib import Path
+
+# 从 scripts/ 目录直接运行时，把项目根加进 sys.path，
+# 否则 from app.llm import llm 会 ModuleNotFoundError
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 import httpx
 
@@ -60,16 +67,45 @@ def main() -> int:
     print(f"项目 ID: {pid}\n")
 
     t0 = time.time()
-    answers_pool = {
-        "problem": "全城 30 家店，每家每天报损 200-300 元，主要是鲜奶和水果过期没发现",
-        "users": "店员负责入库扫码，店长每天看临期清单",
-        "core_actions": ["扫码录入原料和保质期", "每天推送临期清单", "自动算出建议处理方式"],
-        "delivery_form": "手机网页，店员用微信扫码打开",
-        "success_metrics": ["报损金额降低 40%", "临期提醒准确率 95%"],
-        "constraints": "预算 8 万，两个月上线，要能离线用",
-        "non_goals": ["不做供应链采购", "不做会员系统"],
-        "status_quo": "现在靠店员贴手写标签，经常漏看",
-    }
+
+    # 答案池：根据产品想法动态生成，不再写死。
+    #
+    # 之前写死成奶茶店的数据，结果跑「作业批改」项目时把奶茶店的答案
+    # 提交了进去 —— 轨迹里能看到搜索查询变成「全城 30 家店…报损」，
+    # 整个 PRD 基于错误数据生成。这种脚本缺陷会污染审查结论。
+    #
+    # 现在：让模型根据 idea 现场生成一套合理的答案。
+    import asyncio as _aio
+
+    from app.llm import llm as _llm
+
+    async def _gen_answers() -> dict:
+        sys_p = """你是产品需求的被访者。根据给定的产品想法，给出合理的需求回答。
+
+只输出 JSON，每个字段值是字符串或字符串数组：
+{
+  "problem": "具体场景下遇到的具体麻烦，带数量和频率",
+  "users": "谁会天天用它",
+  "core_actions": ["系统替人做完的动作1", "动作2"],
+  "delivery_form": "交付形态，如网页/小程序/API",
+  "success_metrics": ["可量化指标1（带数字）"],
+  "constraints": "预算、工期、技术限制",
+  "non_goals": ["明确不做的1"],
+  "status_quo": "现在怎么凑合做的"
+}
+
+要求：数字要具体（不要写"很多""经常"），结合产品领域给出真实可信的答案。"""
+        try:
+            d = await _llm.chat_json(sys_p, f"产品想法：{idea}", temperature=0.3,
+                                     max_tokens=1200, purpose="测试脚本：生成假设答案")
+            return d or {}
+        except Exception as e:  # noqa: BLE001
+            print(f"  生成答案失败，用空池：{type(e).__name__}")
+            return {}
+
+    answers_pool = _aio.run(_gen_answers())
+    if answers_pool:
+        print(f"已生成答案池：{list(answers_pool.keys())}\n")
 
     steps = [
         ("首轮澄清", "", "auto", None),

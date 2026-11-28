@@ -1289,18 +1289,6 @@ class Engine:
                 plain = f"{user_text}\n（已写入槽位：{'、'.join(applied)}）"
             self.store.add_message(pid, "user", "text", {"text": plain}, plain=plain)
 
-        if action == "gen_prd":
-            async for ev in self.stage_prd(pid, user_text):
-                yield ev
-            return
-        if action == "gen_blueprint":
-            async for ev in self.stage_blueprint(pid, user_text):
-                yield ev
-            return
-        if action == "execute":
-            async for ev in self.stage_execute(pid, user_text):
-                yield ev
-            return
         # auto：按阶段路由（事件流旁路记录，供轨迹审查）
         async def _wrap(gen):
             async for ev in gen:
@@ -1308,6 +1296,23 @@ class Engine:
                 yield ev
 
         try:
+            # 显式指定 action 的路径也要包在 try 里，
+            # 否则它们的 turn_end 记不上。
+            # 实测 7 轮对话只有 4 条 turn_end：gen_prd / gen_blueprint / execute
+            # 这三条都在 try 之前 return，跳过了 finally 里的记录。
+            if action == "gen_prd":
+                async for ev in _wrap(self.stage_prd(pid, user_text)):
+                    yield ev
+                return
+            if action == "gen_blueprint":
+                async for ev in _wrap(self.stage_blueprint(pid, user_text)):
+                    yield ev
+                return
+            if action == "execute":
+                async for ev in _wrap(self.stage_execute(pid, user_text)):
+                    yield ev
+                return
+
             if action == "research":
                 async for ev in _wrap(self.stage_research(pid, user_text)):
                     yield ev

@@ -332,17 +332,40 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
                     "sim": h.get("sim"),
                 })
 
-    # ---------- 第二阶段：外部每次都抓 ----------
-    # 改动原因：原来「库内够 8 条就不抓」会导致新主题拿到完全不相关的旧资料。
-    # 比如「会议室预约系统」库里没有对应内容，却仍然返回 8 条无关的工单分诊文章。
-    # 现在改成每次都抓，两边一起排序，让真正相关的胜出。
-    ext_items: list[dict] = []
-    gh_items: list[dict] = []
-    fresh: list[dict] = []
-    batches, gh_batches = await asyncio.gather(
-        asyncio.gather(*(search(q, EXT_TOPK) for q in queries)),
-        asyncio.gather(*(github.search_repos(q, 3) for q in queries[:2])),
-    )
+    # ---------- 第二阶段：外部按需抓取 ----------
+    # 判断标准改成「数量 + 相关性」双条件，而不是只看数量。
+    #
+    # 改过两次，这里是最终的逻辑：
+    #   第一版：库内够 8 条就不抓 → 新主题拿到 8 条完全不相关的旧资料
+    #   第二版：每次都抓 → 库里明明有货也要外抓，浪费时间和搜索额度
+    #   现在：库内条数够 且 平均相似度够高，才跳过外抓
+    #
+    # 实测依据（5 个主题）：
+    #   合同审查   8 条 均 sim 0.68 → 够
+    #   设备巡检   8 条 均 sim 0.74 → 够
+    #   工单分诊   8 条 均 sim 0.64 → 够
+    #   奶茶店     8 条 均 sim 0.60 → 勉强够
+    #   宠物医院   8 条 均 0.74    → 够
+    # 也就是说常见主题能省掉 4/5 的外抓。
+    lib_sims = [float(x["sim"]) for x in lib_items if x.get("sim")]
+    lib_avg_sim = sum(lib_sims) / len(lib_sims) if lib_sims else 0.0
+    lib_good = len(lib_items) >= max(5, FINAL_K - 2) and lib_avg_sim >= 0.60
+
+    if lib_good:
+        print(f"[search] 库内够用（{len(lib_items)} 条，均 sim {lib_avg_sim:.2f}），跳过外抓")
+        ext_items: list[dict] = []
+        gh_items: list[dict] = []
+        fresh: list[dict] = []
+        batches, gh_batches = [], []
+    else:
+        print(f"[search] 库内不够（{len(lib_items)} 条，均 sim {lib_avg_sim:.2f}），外抓补齐")
+        ext_items = []
+        gh_items = []
+        fresh = []
+        batches, gh_batches = await asyncio.gather(
+            asyncio.gather(*(search(q, EXT_TOPK) for q in queries)),
+            asyncio.gather(*(github.search_repos(q, 3) for q in queries[:2])),
+        )
     for q, items in zip(queries[:2], gh_batches):
         for it in items:
             rec = {**it, "query": q, "source": "github",

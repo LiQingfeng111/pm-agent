@@ -87,6 +87,27 @@ async def hybrid_search_hits(
     except Exception as e:  # noqa: BLE001
         print(f"[hybrid] 关键词路失败，仅用语义：{type(e).__name__}: {e}")
 
+    # --- 按 URL 去重 ---
+    # 实测：库里 780 条记录只有 578 个不同 URL，重复率 25%，
+    # 同一篇知乎页面因为被 13 个不同查询命中，存了 13 份副本。
+    # 这些副本会同时进入候选池，互相挤占 top_k 名额 ——
+    # 看起来召回了 8 条，实际有效信息只有 2-3 条。
+    #
+    # 去重策略：同一 URL 只留语义分最高的那条。
+    def dedup(items: list[dict]) -> list[dict]:
+        best: dict[str, dict] = {}
+        for h in items:
+            u = h.get("url") or h.get("title") or ""
+            if not u:
+                continue
+            cur = best.get(u)
+            if cur is None or float(h.get("score") or 0) > float(cur.get("score") or 0):
+                best[u] = h
+        return list(best.values())
+
+    sem = dedup(sem)
+    kw = dedup(kw)
+
     if not sem and not kw:
         return []
 

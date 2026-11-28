@@ -90,35 +90,25 @@ class Engine:
         p = self._project(pid)
         yield self._ev_status("产品经理正在拆解你的需求…")
 
-        # 语义比对：这轮说法与项目核心需求是否还在同一话题上。
+        # 话题冲突的判定：完全交给模型，不注入向量相似度提示。
         #
-        # 实测结论（重要）：单靠向量相似度分不开「同话题补充细节」和「换话题」。
-        # 真实数据：
-        #   同话题补充   0.563 / 0.607 / 0.722
-        #   换话题       0.557 / 0.630
-        # 两个区间完全重叠，分界带是负的（-0.068）。
-        # 原因是 bge-m3 对中文短句普遍给高分，语义接近但主题不同时也在 0.55+。
+        # 曾经的做法是把「本轮说法与核心需求的向量相似度」作为提示喂给模型。
+        # 做了 A/B 实测（scripts/test_drift_ab.py，9 个用例含换话题/补充/边界）：
         #
-        # 所以这里不硬下"是否换话题"的判断，只把分数和这个局限性一起告诉模型，
-        # 让模型自己结合上下文判。之前给一个假阈值反而是误导。
-        drift_hint = ""
-        if (user_text or "").strip():
-            try:
-                sim = await self.vectors.topic_similarity(pid, user_text)
-                if sim:
-                    drift_hint = (
-                        f"\n\n【系统提示·仅供参考】本轮说法与此前核心需求"
-                        f"「{sim['previous']}」的向量相似度为 {sim['score']}。"
-                        "\n注意：这个分数对中文短句区分度很低 ——"
-                        "实测同话题补充（0.56~0.72）与换话题（0.56~0.63）区间重叠，"
-                        "不能单凭它判定是否换话题。"
-                        "请你结合对话上下文自己判断：用户是在补充原需求，还是真的换了产品。"
-                    )
-            except Exception as e:  # noqa: BLE001 - 语义比对失败不影响主流程
-                print(f"[engine] 话题相似度计算失败：{e}")
+        #     带向量提示： 9/9 正确
+        #     不带提示：   9/9 正确
+        #
+        # 完全一样。说明模型凭对话历史就能准确判断，向量分数对它没有增益。
+        #
+        # 而且这个分数本身不可靠：实测同话题补充（0.56~0.72）与
+        # 换话题（0.56~0.63）区间重叠，分界带 -0.068。
+        # 给一个测不准的数字，反而有误导风险。
+        #
+        # 所以直接去掉 —— 少一次 embed 调用，少一处误导源。
+        # 判定依据全部来自对话上下文（DISCOVERY_SYSTEM 里已有完整规则）。
 
         try:
-            data = await self._analyze(p, user_text + drift_hint if drift_hint else user_text)
+            data = await self._analyze(p, user_text)
         except LLMError as e:
             yield {"type": "error", "text": f"模型调用失败：{e}"}
             return

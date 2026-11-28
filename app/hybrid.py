@@ -89,10 +89,24 @@ async def hybrid_search_hits(
 
     if not sem and not kw:
         return []
+
+    # 单路降级时也要打标记，否则前端和轨迹里看不出这条是怎么来的。
+    # 实测踩坑：多查询场景下语义路偶尔失败，走了这里的关键词降级分支，
+    # 返回结果缺 from/sim，排查时完全看不出排序依据。
+    def _mark(items: list[dict], tag: str) -> list[dict]:
+        out = []
+        for h in items[:top_k]:
+            hh = dict(h)
+            hh.setdefault("from", tag)
+            if "sim" not in hh and hh.get("score") is not None:
+                hh["sim"] = round(float(hh["score"]), 4)
+            out.append(hh)
+        return out
+
     if not sem:
-        return kw[:top_k]
+        return _mark(kw, "kw")
     if not kw:
-        return sem[:top_k]
+        return _mark(sem, "sem")
 
     # --- RRF 融合：用 url 作为文档唯一标识 ---
     def key(h: dict) -> str:

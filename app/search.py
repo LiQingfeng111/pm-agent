@@ -252,15 +252,31 @@ async def page_text(url: str, limit: int = 1600) -> str:
 
 
 def compact_results(results: list[dict], limit: int = 8) -> list[dict]:
-    """给前端用的精简结果：只留标题、链接、摘要、来源。"""
+    """给前端用的精简结果。
+
+    保留调试/审查需要的字段：
+    - rrf：融合排名分数，能看出这条是凭什么排在这个位置
+    - from：说明是语义路命中、关键词路命中、还是两路都中
+    - sim：语义相似度，判断相关性够不够
+    - query：这条结果来自哪个查询
+
+    之前只留了 title/url/snippet/source，导致前端和轨迹里完全看不到
+    排序依据 —— 实测排查「为什么这条排第一」时无从下手。
+    """
     out = []
     for r in results[:limit]:
-        out.append({
+        item = {
             "title": (r.get("title") or r.get("url") or "")[:140],
             "url": r.get("url", ""),
             "snippet": (r.get("snippet") or "")[:260],
             "source": r.get("source", "web"),
-        })
+        }
+        # 按需附加，有才带，避免污染旧数据
+        for k in ("rrf", "from", "sim", "score", "query"):
+            v = r.get(k)
+            if v is not None and v != "":
+                item[k] = round(v, 6) if isinstance(v, float) else v
+        out.append(item)
     return out
 
 
@@ -309,7 +325,11 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
                     "query": q,
                     # 记录库内排名，供后续融合用
                     "lib_rank": len(lib_items) + 1,
+                    # 这两项来自 hybrid_search_hits 的双路召回结果，
+                    # 之前漏传导致前端和轨迹里看不到排序依据
                     "from": h.get("from"),
+                    "rrf": h.get("rrf_score"),
+                    "sim": h.get("sim"),
                 })
 
     # ---------- 第二阶段：外部每次都抓 ----------
@@ -393,8 +413,13 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
         for it in merged:
             it["rrf"] = round(score_map.get(it.get("url", ""), 0.0), 6)
     elif lib_ids:
+        # 只有库内一路时，不要粗暴全置 0 —— 保留 hybrid_search_hits
+        # 已经算好的双路 RRF 分（语义 + 关键词融合的结果）。
+        # 之前这里统一置 0，导致完整流程里看到的全是 RRF=0，
+        # 完全看不出排序依据。
         for it in merged:
-            it["rrf"] = 0.0
+            if it.get("rrf") is None:
+                it["rrf"] = 0.0
 
     # ---- 最终截断：保证 GitHub 至少留 1 条 ----
     # 否则 GitHub 抓了 6 条，全被网页挤掉，等于没抓。

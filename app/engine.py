@@ -27,16 +27,37 @@ class Engine:
         return p
 
     def _history_text(self, pid: str, limit: int = 24) -> str:
+        """拼对话历史，供澄清阶段参考。
+
+        隔离原则（重要）：
+        澄清阶段要判断的是「用户到底想要什么产品」，所以只该看
+        用户说的话 + PM 的追问，不该混入其他阶段产生的中间产物。
+
+        实测踩过的坑：不加筛选时，以下内容会被塞进来，污染判断 ——
+        - kind='web'（联网检索结果）：里面是外部网页标题，
+          比如搜到「AI 工单自动分类 派单 客服 ticket triage」，
+          模型可能误以为用户提过这些词
+        - kind='blueprint'（方案）：技术细节（classify_ticket、/api/...）
+        - kind='exec'（落地包）：任务拆解细节
+
+        这些都跟「澄清需求」无关，反而会干扰话题判断。
+        所以只保留对话性质的消息：questions / text。
+        """
+        KEEP_KINDS = {"questions", "text"}
         msgs = self.store.list_messages(pid, limit=limit)
         lines: list[str] = []
         for m in msgs:
-            if m["kind"] in ("note",):
+            kind = m.get("kind")
+            if kind not in KEEP_KINDS:
+                continue
+            # 纯状态提示没有信息量
+            if kind == "note":
                 continue
             who = "用户" if m["role"] == "user" else "PM"
             text = m.get("plain") or ""
             if not text:
                 p = m.get("payload") or {}
-                text = (p.get("reply") or p.get("summary") or p.get("title") or "")[:400]
+                text = (p.get("reply") or p.get("understanding") or "")[:400]
             if text:
                 lines.append(f"{who}：{text[:600]}")
         return "\n".join(lines[-20:])

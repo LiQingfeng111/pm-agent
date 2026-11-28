@@ -355,12 +355,104 @@ class PgStore:
     # ---------------- 记忆 ----------------
 
     def memory_list(self, pid: str, limit: int = 80) -> list[str]:
+        """读项目长期记忆，做近义去重。
+
+        为什么需要去重：
+        append_memory 用的是 ON CONFLICT DO NOTHING，只能挡住完全相同的字符串。
+        但模型每轮会用不同措辞表达同一件事，实测同一个项目里出现过：
+
+            「格式规范来源学校仍未确定，这是能否开工的前置条件」
+            「格式规范来自哪所学校仍未确定」
+            「格式规范来源学校是开工前置条件，未定则不能进入 PRD 定稿」
+
+        三条说的是同一件事，全进了上下文，既浪费 token 也稀释重点。
+
+        去重策略：新记忆如果与已保留的某条高度相似就跳过。
+        相似度用「字符重合比例 + 关键数字是否一致」判断，
+        不用向量 —— 这里数据量小（几十条），字符比较足够且零开销。
+        """
         with self.cursor() as cur:
             cur.execute(
                 "SELECT content FROM memories WHERE project_id = %s ORDER BY id LIMIT %s",
                 (pid, limit),
             )
-            return [r["content"] for r in cur.fetchall()]
+            rows = [r["content"] for r in cur.fetchall()]
+
+        # 中文近义去重：抽取「核心名词」比对，而不是字符重合度。
+        #
+        # 为什么换方法（实测依据）：
+        # 下面四句说的是同一件事 ——「格式规范的来源学校还没定」：
+        #   「格式规范的具体来源学校必须明确，否则检查规则无法固定」
+        #   「格式规范来自哪所学校仍未确定」
+        #   「格式规范来源学校仍未确定，这是能否开工的前置条件」
+        #   「格式规范来源学校是开工前置条件，未定则不能进入 PRD 定稿」
+        #
+        # 字符重合度只有 0.4~0.6，之前卡阈值 0.75 完全检不出。
+        # 但它们共享同一组核心名词：格式 / 规范 / 学校。
+        #
+        # 所以改成：从每条记忆里抽出"领域名词"，看关键名词是否重合。
+        # 中文没有分词器，这里用「已有记忆里出现过的词组」做词典反查。
+        import re as _re
+
+        # 状态类词汇：出现这些说明是"还没定"的临时状态，不参与名词提取
+        STATE_WORDS = (
+            "仍未确定", "还没确定", "未确定", "待确认", "需要确认", "必须明确",
+            "仍需确认", "未定", "不确定", "待定", "还没定",
+        )
+
+        def nouns(s: str) -> set[str]:
+            """抽取核心名词：优先用已知领域词表，再用 2-3 字连续片段兜底。"""
+            s2 = s
+            for w in STATE_WORDS:
+                s2 = s2.replace(w, " ")
+            # 已知领域名词（这个项目里最常重复的几个主题）
+            KNOWN = (
+                "格式规范", "格式", "规范", "学校", "论文", "学生", "用户",
+                "准确率", "查准率", "查全率", "指标", "槽位", "预算",
+                "工期", "上线", "交付", "评审", "术语", "翻译", "工单",
+                "分诊", "派单", "紧急度", "类型", "导出", "下载",
+            )
+            found = {k for k in KNOWN if k in s2}
+            # 再补几个 3 字片段（覆盖词表外的主题）
+            clean = "".join(c for c in s2 if c.isalnum())
+            for i in range(0, max(0, len(clean) - 2)):
+                seg = clean[i:i + 3]
+                if len(seg) == 3 and all("\u4e00" <= c <= "\u9fff" for c in seg):
+                    found.add(seg)
+            return found
+
+        kept: list[str] = []
+        kept_nouns: list[tuple[set[str], list[str]]] = []
+
+        for text in rows:
+            ns = nouns(text)
+            nums = _re.findall(r"\d+", text)
+            if not ns:
+                kept.append(text)
+                continue
+            dup = False
+            for kn, knums in kept_nouns:
+                if not kn:
+                    continue
+                # 用领域名词（2 字以上）的重合判断主题
+                key_a = {n for n in ns if len(n) >= 2}
+                key_b = {n for n in kn if len(n) >= 2}
+                if not key_a or not key_b:
+                    continue
+                inter = key_a & key_b
+                # 关键名词重合 ≥2 个，且数字一致 → 同一主题，判重
+                if len(inter) >= 2 and nums == knums:
+                    dup = True
+                    break
+                # 完全相同的名词集合也算
+                if key_a == key_b and nums == knums:
+                    dup = True
+                    break
+            if not dup:
+                kept.append(text)
+                kept_nouns.append((ns, nums))
+
+        return kept[-24:] if len(kept) > 24 else kept
 
     def append_memory(self, pid: str, items: list[str]) -> list[str]:
         clean = [i.strip() for i in items if isinstance(i, str) and i.strip()]

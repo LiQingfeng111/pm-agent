@@ -93,6 +93,10 @@ CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_search_cache_query_trgm ON search_cache USING gin (query gin_trgm_ops);
 
 -- 单条检索结果，便于按标题/链接做二次检索与溯源
+-- 检索资料池：全局共享，不按项目隔离。
+-- 抓回来的是公开资料（博客、GitHub 仓库），不属于任何对话，
+-- 抓一次所有对话都能复用，避免重复抓取和浪费搜索额度。
+-- 按 url 保证唯一，同一页面不存多份副本。
 CREATE TABLE IF NOT EXISTS search_hits (
     id         BIGSERIAL PRIMARY KEY,
     cache_id   BIGINT NOT NULL REFERENCES search_cache(id) ON DELETE CASCADE,
@@ -100,7 +104,6 @@ CREATE TABLE IF NOT EXISTS search_hits (
     url        TEXT NOT NULL DEFAULT '',
     snippet    TEXT NOT NULL DEFAULT '',
     body       TEXT NOT NULL DEFAULT '',
-    project_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- updated_at 用于时效性判断：同一个 URL 被重新抓到时更新这个字段，
     -- 让它重新进入"新资料"行列，而不是一直躺在库里当旧数据
@@ -599,20 +602,22 @@ class PgStore:
 
     def put_search_cache(
         self, query: str, engine: str, results: list[dict], ttl_seconds: int = 3600,
-        project_id: str | None = None,
     ) -> None:
         """写检索缓存 + 落 search_hits。
 
-        search_hits 按 URL 去重（不再是"删掉旧的整批重建"）。
+        search_hits 是**全局共享**的公开资料池，不按项目隔离。
 
-        为什么改：
-        实测 780 条记录只有 578 个不同 URL，重复率 25%，
-        同一篇知乎页面被 13 个不同查询命中后存了 13 份副本。
-        这些副本在检索时会同时进候选池，互相挤占名额。
+        设计决定（明确了，之前是含糊的）：
+        抓回来的是 CSDN 博客、GitHub 仓库这类公开资料，不属于任何对话。
+        抓一次，所有对话复用 —— 否则每开一个类似主题的项目都要重抓，
+        浪费时间还消耗搜索额度（GitHub 未配 token 时只有 10 次/分钟）。
 
-        现在同一 URL 只保留一条：标题/正文/snippet 用最新的覆盖，
-        updated_at 刷新（时效性判断靠它），cache_id 保留最早那条的
-        （避免一个 URL 因为换了查询就被 CASCADE 删掉）。
+        原来的 search_hits.project_id 列是历史遗留：
+        583 条记录里 582 条是 NULL，写的时候没人传，查的时候也没人过滤，
+        纯粹是死字段。已删除。
+
+        search_hits 按 URL 去重（见下方 ON CONFLICT），
+        避免同一页面被不同查询命中后存多份副本。
         """
         with self.cursor() as cur:
             cur.execute(
@@ -634,8 +639,7 @@ class PgStore:
                 """CREATE UNIQUE INDEX IF NOT EXISTS idx_search_hits_url_unique
                    ON search_hits(url) WHERE url <> ''"""
             )
-            # 清掉历史遗留的重复（同一个 url 保留 id 最小的那条，
-            # 但把最新内容合并进去）
+            # 清掉历史遗留的重复（同一个 url 保留 id 最小的那条）
             cur.execute(
                 """DELETE FROM search_hits a USING search_hits b
                    WHERE a.url = b.url AND a.url <> '' AND a.id > b.id"""
@@ -647,9 +651,9 @@ class PgStore:
                     continue
                 cur.execute(
                     """INSERT INTO search_hits
-                         (cache_id, title, url, snippet, body, project_id,
+                         (cache_id, title, url, snippet, body,
                           created_at, updated_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, now(), now())
+                       VALUES (%s, %s, %s, %s, %s, now(), now())
                        ON CONFLICT (url) WHERE url <> '' DO UPDATE
                          SET title = EXCLUDED.title,
                              snippet = EXCLUDED.snippet,
@@ -659,8 +663,7 @@ class PgStore:
                              -- 不要因为换了查询就被 CASCADE 连带删除
                              cache_id = COALESCE(search_hits.cache_id, EXCLUDED.cache_id)""",
                     (cid, (r.get("title") or "")[:400], u,
-                     (r.get("snippet") or "")[:1500], (r.get("page") or "")[:6000],
-                     project_id),
+                     (r.get("snippet") or "")[:1500], (r.get("page") or "")[:6000]),
                 )
 
     def search_hits(self, keyword: str, limit: int = 10) -> list[dict]:

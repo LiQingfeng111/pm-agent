@@ -65,6 +65,242 @@ _sem_cache: dict[str, tuple[bool, float, str]] = {}
 # 检查项
 # ---------------------------------------------------------------------------
 
+def check_metric_consistency(prd: dict, report: Report) -> None:
+    """检查指标之间是否存在数学矛盾。
+
+    实测发现的真实问题（来自交叉评审）：
+    「若 90% 为逐题一致率，则一份 10 题作业全部一致的概率约 0.9^10≈35%，
+      直接通过率上限远低于 70%；两个指标在题级/份级口径上数学不自洽」
+
+    这类问题纯靠规则就能抓，不需要模型判断：
+    - 逐题准确率 90%  + 要求整份通过率 70% → 数学上不可能（0.9^N 会衰减）
+    - 单题耗时 60 秒  + 要求整份 20 秒    → 时间上不可能
+    - 覆盖率 95%     + 要求零漏报        → 定义上冲突
+
+    检查逻辑：
+    1. 抽取所有指标里的数字和百分比，识别「题级/份级」「单次/批量」口径
+    2. 对可能冲突的组合做算术验证
+    3. 只在明确算不通时报警，模棱两可的交给人看
+    """
+    metrics = prd.get("metrics") or []
+    if len(metrics) < 2:
+        return
+
+    def text_of(m: dict) -> str:
+        return f"{m.get('name','')} {m.get('target','')} {m.get('how','')}"
+
+    def pct(s: str) -> float | None:
+        """从文字里抽百分比，返回 0-100 的数值。"""
+        import re as _re
+
+        m = _re.search(r"(\d+(?:\.\d+)?)\s*%", s)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+    def secs(s: str) -> float | None:
+        """从文字里抽秒数。"""
+        import re as _re
+
+        m = _re.search(r"(\d+(?:\.\d+)?)\s*(秒|s\b|sec)", s)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        m = _re.search(r"(\d+(?:\.\d+)?)\s*(分钟|min)", s)
+        if m:
+            try:
+                return float(m.group(1)) * 60
+            except ValueError:
+                return None
+        return None
+
+    # ---- 1. 逐题准确率 vs 整份通过率 ----
+    # 关键：只认「准确率/一致率/正确率」这类质量指标，
+    # 不能把「使用率/留存率/覆盖率」也算进来 —— 它们不是同一个维度。
+    #
+    # 踩过的坑：原来只看百分比 + 关键词，把
+    # 「讲评清单使用率 ≥80%」当成了逐题准确率，
+    # 算出「10 题全对上限 10.7%」，误报。
+    QUALITY_KEYS = ("准确率", "一致率", "正确率", "命中率", "召回率", "精确率")
+    # 这些词出现说明是运营/使用维度，不参与数学验证
+    USAGE_KEYS = ("使用率", "留存", "活跃", "覆盖率", "采用率", "满意度",
+                  "观看率", "打开率", "完成率")
+
+    item_level = []   # (name, pct)
+    whole_level = []  # (name, pct)
+    for m in metrics:
+        t = text_of(m)
+        p = pct(t)
+        if p is None:
+            continue
+        name = m.get("name", "")
+        # 运营类指标直接跳过
+        if any(k in t for k in USAGE_KEYS):
+            continue
+        # 必须是质量类指标
+        if not any(k in t for k in QUALITY_KEYS):
+            continue
+        if any(k in t for k in ("逐题", "每道题", "单题", "各题", "按题")):
+            item_level.append((name, p))
+        elif any(k in t for k in ("整份", "每份", "一份", "全篇", "整体通过")):
+            whole_level.append((name, p))
+
+    # 兜底：名目是「准确率」按逐题算，名目是「通过率」按整份算
+    if not item_level:
+        for m in metrics:
+            t = text_of(m)
+            p = pct(t)
+            if p and any(k in t for k in QUALITY_KEYS) \
+                    and not any(k in t for k in USAGE_KEYS):
+                item_level.append((m.get("name", ""), p))
+    if not whole_level:
+        for m in metrics:
+            t = text_of(m)
+            p = pct(t)
+            if p and "通过率" in t and not any(k in t for k in USAGE_KEYS):
+                whole_level.append((m.get("name", ""), p))
+
+    # 估算题量：从指标或功能描述里找「N 题」
+    import re as _re
+
+    n_items = 10  # 默认按 10 题估
+    for src in (metrics, prd.get("mvp_features") or []):
+        for m in src:
+            txt = f"{m.get('name','')} {m.get('target','')} {m.get('desc','')}"
+            mm = _re.search(r"(\d+)\s*题", txt)
+            if mm:
+                try:
+                    n_items = int(mm.group(1))
+                    break
+                except ValueError:
+                    pass
+        else:
+            continue
+        break
+    if not 1 <= n_items <= 100:
+        n_items = 10
+
+    # 只取最严格的那一组比对（准确率最低的 vs 通过率最高的），
+    # 避免多个同类指标互相干扰。
+    # 比如同时有「客观题准确率 98%」和「解答题一致率 90%」，
+    # 应该用 90%（更严格）去算整份通过率上限。
+    if item_level and whole_level:
+        worst_item = min(item_level, key=lambda x: x[1])
+        best_whole = max(whole_level, key=lambda x: x[1])
+        # 同名指标不和自己比（实测「生成准确率」既被当成逐题又被当成整份）
+        if worst_item[0] != best_whole[0]:
+            cap = (worst_item[1] / 100.0) ** n_items * 100
+            if best_whole[1] > cap + 5:  # 留 5 个点容差
+                report.add(
+                    "error", "PRD-007",
+                    f"指标「{worst_item[0]}」与「{best_whole[0]}」",
+                    f"逐题 {worst_item[1]:.0f}% 的前提下，一份 {n_items} 题全部达标的"
+                    f"理论上限约 {cap:.1f}%，但要求整份通过率 {best_whole[1]:.0f}%，"
+                    f"数学上做不到",
+                    f"要么把整份通过率降到 {cap:.0f}% 以下，"
+                    f"要么明确「通过」不是指全部题目都对（比如允许 1-2 题错）",
+                )
+
+    # ---- 2. 单次耗时 vs 整份/批量耗时 ----
+    single = []   # (name, secs)
+    total = []    # (name, secs)
+    for m in metrics:
+        t = text_of(m)
+        s = secs(t)
+        if s is None:
+            continue
+        if any(k in t for k in ("单题", "每道题", "一道题", "单项")):
+            single.append((m.get("name", ""), s))
+        elif any(k in t for k in ("整份", "每份", "一份", "全流程", "端到端")):
+            total.append((m.get("name", ""), s))
+
+    for sname, ss in single:
+        for tname, ts in total:
+            if ts < ss:
+                report.add(
+                    "error", "PRD-008",
+                    f"指标「{sname}」与「{tname}」",
+                    f"单题要 {ss:.0f} 秒，但整份只给 {ts:.0f} 秒，"
+                    f"一份至少 {n_items} 题，时间上不可能",
+                    "核对是不是把「人工有效工时」和「全流程墙钟时间」混在一起了",
+                )
+
+
+def check_feature_vs_nongoal(prd: dict, report: Report) -> None:
+    """检查 P0 功能是否落进了「明确不做」的范围。
+
+    实测发现的真实问题（来自交叉评审）：
+    「『按步骤给分』的前提就是识别多步手写推理链，与非目标明确排除的能力
+      直接重叠；解答题与证明题的边界未界定，P0 范围事实上落进了被排除区间」
+
+    但这个检查很容易误报，实测踩过：
+    非目标写「不做作文、简答、论述这类主观题的自动评分，本期只做有明确标准的」，
+    去掉否定词后切出「填空题」「选择题」，
+    结果 P0 功能「自动判对错」因为描述里提到填空题就报冲突 —— 误报。
+    实际上那正说明两者是一致的（只做客观题）。
+
+    修法：只在「P0 功能名本身」和「非目标核心概念」高度重合时才报，
+    而且要求关键词长度 >= 4 且不落在「举例」语境里。
+    """
+    feats = [f for f in (prd.get("mvp_features") or []) if f.get("priority") == "P0"]
+    non_goals = prd.get("non_goals") or []
+    if not feats or not non_goals:
+        return
+
+    import re as _re
+
+    NEG = ("不做", "不支持", "不涉及", "不提供", "不用", "排除", "禁止",
+           "不实现", "暂不", "不包含", "不处理", "不碰")
+    # 这些词出现说明后面是「要做什么」的正面描述，不属于被排除的对象。
+    # 实测踩坑：非目标写「本期不做 PDF 还原排版，只交付 Markdown 文件」，
+    # 只想到「只做/仅做」，漏了「只交付」，结果 Markdown 被当成排除对象，
+    # 所有涉及 Markdown 的 P0 功能全被误报。
+    POSITIVE_HINT = ("只做", "仅做", "本期做", "只支持", "只交付", "只输出",
+                     "只提供", "只服务", "只保留", "只处理", "聚焦", "限定")
+
+    def core_of(ng: str) -> list[str]:
+        s = str(ng)
+        # 非目标常写成「不做 X，只做 Y」的形式。
+        # 必须把「只做」之后的正面描述整段砍掉，否则会把 Y 里的词
+        # 当成被排除的对象 —— 实测踩坑：非目标尾句「只交付 Markdown」，
+        # 把 Markdown 切出来当关键词，结果所有涉及 Markdown 的 P0 功能全被误报。
+        for ph in POSITIVE_HINT:
+            idx = s.find(ph)
+            if idx > 0:
+                s = s[:idx]
+                break
+        for n in NEG:
+            s = s.replace(n, " ")
+        parts = [p.strip() for p in _re.split(r"[，,。；;、/\s]+", s) if p.strip()]
+        # 门槛提到 4 字：3 字片段太容易撞（如「文档」「输出」）
+        return [p for p in parts if len(p) >= 4]
+
+    for f in feats:
+        fname = (f.get("name") or "").strip()
+        fdesc = (f.get("desc") or "").strip()
+        if not fname:
+            continue
+        for ng in non_goals:
+            kws = core_of(ng)
+            # 只用功能名比对，不用描述 —— 描述里提到反面例子是正常的
+            hits = [k for k in kws if k in fname]
+            if hits:
+                report.add(
+                    "warn", "PRD-009",
+                    f"P0 功能「{fname}」",
+                    f"功能名里出现了非目标「{str(ng)[:30]}」的核心词"
+                    f"（{'、'.join(hits[:2])}），可能范围冲突",
+                    "确认这个功能是不是真的落在「明确不做」的范围里；"
+                    "如果是，要么降级为 P1/P2，要么把它从非目标里移除",
+                )
+                break
+
+
 def check_prd(prd: dict, report: Report) -> None:
     """PRD 自身的完整性。"""
     feats = prd.get("mvp_features") or []
@@ -340,9 +576,29 @@ def check_all(prd: dict, ex: dict) -> Report:
     """
     r = Report()
     check_prd(prd, r)
+    # PRD 内部自洽性 —— 不需要落地包，生成完 PRD 就能查
+    check_metric_consistency(prd, r)
+    check_feature_vs_nongoal(prd, r)
     if ex:
         check_exec_internal(ex, r)
         check_consistency(prd, ex, r)
+    return r
+
+
+def check_prd_only(prd: dict) -> Report:
+    """只检查 PRD 自身（生成 PRD 后立刻调用，不等落地包）。
+
+    为什么单独开一个入口：
+    实测发现「指标数学矛盾」「P0 与非目标冲突」这两类问题，
+    原来要等到落地阶段才被交叉评审发现，那时 PRD 已经定稿，
+    改起来成本高。
+
+    现在 PRD 一生成就查，发现问题能当场修正。
+    """
+    r = Report()
+    check_prd(prd, r)
+    check_metric_consistency(prd, r)
+    check_feature_vs_nongoal(prd, r)
     return r
 
 

@@ -463,6 +463,25 @@ class Engine:
             return
 
         data["_slots"] = slots
+
+        # ---- PRD 生成后立刻做自洽性检查 ----
+        # 不等落地阶段。实测这两类问题原来要到交叉评审才被发现，
+        # 那时 PRD 已定稿：
+        #   - 指标数学矛盾：逐题 90% 却要求整份通过率 70%（0.9^10≈35%）
+        #   - P0 功能落进非目标范围
+        # 现在生成完就查，有问题当场告诉用户。
+        prd_report = None
+        try:
+            prd_report = verify.check_prd_only(data)
+            if prd_report.issues:
+                print(f"[engine] PRD 自洽检查：{len(prd_report.errors)} error, "
+                      f"{len(prd_report.warns)} warn")
+        except Exception as e:  # noqa: BLE001
+            print(f"[engine] PRD 自洽检查失败（不影响生成）：{e}")
+
+        if prd_report and prd_report.errors:
+            data["_verify"] = prd_report.to_dict()
+
         ver = self.store.add_version(pid, "prd", data, note=user_text[:120] or "初稿")
         self.store.update_project(pid, prd_json=data, stage="prd")
         if data.get("title"):
@@ -472,10 +491,22 @@ class Engine:
 
         msg = self.store.add_message(
             pid, "assistant", "prd",
-            {"prd": data, "version": ver, "note": user_text[:200]},
+            {"prd": data, "version": ver, "note": user_text[:200],
+             "verify": prd_report.to_dict() if prd_report else None},
             plain=f"PRD v{ver}：{data.get('one_liner','')}",
         )
         yield {"type": "message", "message": msg}
+
+        # 有阻塞级自洽问题就明确提示，别让用户以为没问题
+        if prd_report and prd_report.errors:
+            bad = prd_report.errors
+            yield {
+                "type": "note",
+                "text": f"⚠️ PRD 里发现 {len(bad)} 处自相矛盾，建议先改："
+                        + "；".join(i.detail[:60] for i in bad[:2]),
+                "action": "gen_blueprint",
+            }
+
         yield self._ev_state(self._project(pid))
         yield {
             "type": "note",

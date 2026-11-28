@@ -1,11 +1,12 @@
 """五阶段状态机引擎：澄清 → PRD → 蓝图 → 对齐 → 执行。全部以事件流输出。"""
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any, AsyncIterator
 
-from . import context, prompts, review, verify
+from . import context, prompts, review, trace, verify
 from .config import STAGE_LABELS, settings
 from .llm import LLMError, llm
 from .search import compact_results, deep_search
@@ -87,11 +88,22 @@ class Engine:
     # ================= 1. 澄清 =================
 
     async def _analyze(self, p: dict, user_text: str) -> dict:
-        slots = (p.get("prd") or {}).get("_slots") or {}
+        prd = p.get("prd") or {}
+        slots = prd.get("_slots") or {}
+        # 历史口径变更：让模型知道哪些数字已经被用户改过，
+        # 避免它把旧数字又"恢复"回来
+        changes = prd.get("_changes") or []
+        change_block = ""
+        if changes:
+            lines = [f"- {c['slot']}：{c['from']} → {c['to']}" for c in changes[-5:]]
+            change_block = (
+                "\n\n【历史口径变更】（用户已明确改过，不要用回旧值）：\n"
+                + "\n".join(lines)
+            )
         user = f"""产品原始想法：{p['idea']}
 
 已确认的需求槽位（可能为空）：
-{prompts.fmt_json(slots)}
+{prompts.fmt_json(slots)}{change_block}
 
 长期记忆（用户偏好与硬约束）：
 {chr(10).join(p.get('memory') or []) or '（暂无）'}
@@ -103,7 +115,8 @@ class Engine:
 {user_text or '（用户点了「开始澄清」，还没说话）'}
 
 请完成本轮澄清分析。"""
-        return await llm.chat_json(prompts.DISCOVERY_SYSTEM, user, temperature=0.3)
+        return await llm.chat_json(prompts.DISCOVERY_SYSTEM, user, temperature=0.3,
+                                  purpose="① 澄清：分析需求、生成追问")
 
     async def stage_discovery(
         self, pid: str, user_text: str, answers: list[dict] | None = None,
@@ -151,6 +164,10 @@ class Engine:
         conflict = bool(data.get("topic_conflict"))
 
         prd = p.get("prd") or {}
+        # 深拷贝本轮改动前的槽位快照，用于后面检测口径变化。
+        # 必须深拷贝：prd 是 p["prd"] 的引用，后面 prd["_slots"] = slots
+        # 会直接改到同一个对象上，浅拷贝拿不到旧值。
+        _slots_snapshot = copy.deepcopy(prd.get("_slots") or {})
         # 话题冲突时保住原槽位，避免被新话题静默覆盖
         if not conflict:
             # ---- 关键：用户的结构化答案优先，模型不许改写 ----
@@ -200,6 +217,65 @@ class Engine:
                     merged[s] = vals[0] if len(vals) == 1 else "；".join(vals)
             slots = merged
             prd["_slots"] = slots
+
+        # ---- 口径变化检测：同一槽位的数字被改写时留痕 ----
+        #
+        # 用户常会说错再改口：「一共服务 100 个人」→「说错了，是 100000 人」。
+        # 实测模型多数情况能自己正确覆盖（把 100 人改成 10 万人），
+        # 但那是模型自觉，不是系统保证。这里加一道代码兜底：
+        # 检测槽位里的数字是否被替换，记进 _changes 供追溯，
+        # 并在回复里明确告知用户"已经按新数字改了"，避免旧数字残留。
+        #
+        # 注意：必须用 deepcopy 存旧值。prd 是 p["prd"] 的引用，
+        # 上面 prd["_slots"] = slots 之后，直接取 prd["_slots"] 拿到的
+        # 是同一份对象，永远等于新值 —— 之前这么写导致检测从不触发。
+        changes = list(prd.get("_changes") or [])
+        NUM = re.compile(r"\d[\d,\.]*")
+
+        for key, new_val in slots.items():
+            if key.startswith("_"):
+                continue
+            old_val = _slots_snapshot.get(key)
+            if old_val is None:
+                continue
+            old_text = ("、".join(map(str, old_val))
+                        if isinstance(old_val, list) else str(old_val or ""))
+            new_text = ("、".join(map(str, new_val))
+                        if isinstance(new_val, list) else str(new_val or ""))
+            if not old_text.strip() or not new_text.strip():
+                continue
+            if old_text == new_text:
+                continue
+            old_nums = set(NUM.findall(old_text))
+            new_nums = set(NUM.findall(new_text))
+            if not old_nums or not new_nums or old_nums == new_nums:
+                continue
+            # 数字变了 → 记一条变更
+            gone = old_nums - new_nums
+            added = new_nums - old_nums
+            if gone or added:
+                changes.append({
+                    "slot": key,
+                    "from": "、".join(sorted(gone)) or old_text[:40],
+                    "to": "、".join(sorted(added)) or new_text[:40],
+                    "old": old_text[:120],
+                    "new": new_text[:120],
+                })
+                print(f"[engine] 口径变化 {key}: {gone} → {added}")
+
+        if changes:
+            prd["_changes"] = changes[-20:]  # 只留最近 20 条
+
+            # 如果模型这轮没主动提这件事，补一句告知，避免用户以为旧数字还在
+            said = (reply or "") + (understanding or "")
+            mentioned = any(x in said for x in [*list(
+                {n for c in changes[-3:] for n in [c["to"], c["from"]]}
+            )])
+            if not mentioned and changes:
+                last = changes[-1]
+                note = (f"\n\n（已按最新说法更新「{last['slot']}」的数字："
+                        f"{last['from']} → {last['to']}，之前的数值不再采用。）")
+                reply = (reply or "") + note
 
         # ---- 收尾条件校验：不让模型过早放行 ----
         # 模型有时会在信息还缺的情况下给 ready_for_prd=true，
@@ -350,6 +426,12 @@ class Engine:
             ]
             bundle = await deep_search(bq, settings.SEARCH_TOP_K, read_pages=1)
             benchmark_text = bundle.get("text", "")[:3000]
+            _tr = trace.get()
+            if _tr:
+                _tr.write("search", stage="② PRD 行业基准", queries=bq,
+                          hits=len(bundle.get("results") or []),
+                          results=bundle.get("results") or [],
+                          text=benchmark_text)
         except Exception as e:  # noqa: BLE001
             print(f"[engine] PRD 基准检索失败（不影响生成）：{e}")
 
@@ -374,7 +456,8 @@ class Engine:
 - 你自己补充的基线数字，在 target 字段末尾注明「（建议值，待确认）」
 - 参考了行业基准的数字，在 how 字段里说明依据来源"""
         try:
-            data = await llm.chat_json(prompts.PRD_SYSTEM, user, temperature=0.35, max_tokens=5000)
+            data = await llm.chat_json(prompts.PRD_SYSTEM, user, temperature=0.35, max_tokens=5000,
+                                      purpose="② PRD：生成需求文档")
         except LLMError as e:
             yield {"type": "error", "text": f"PRD 生成失败：{e}"}
             return
@@ -421,6 +504,7 @@ class Engine:
                 prompts.SEARCH_PLAN_SYSTEM,
                 f"产品 PRD 摘要：{prd.get('one_liner','')}\n核心能力：{[f.get('name') for f in prd.get('mvp_features', [])][:8]}",
                 temperature=0.3, max_tokens=400,
+                purpose="③ 方案：生成检索关键词",
             )
             queries = [q for q in (plan.get("queries") or []) if isinstance(q, str)][:3]
             if not queries:
@@ -431,6 +515,12 @@ class Engine:
         bundle = await deep_search(queries, settings.SEARCH_TOP_K, read_pages=2)
         web_text = bundle.get("text", "")
         web_results = bundle.get("results", [])[:8]
+        _tr = trace.get()
+        if _tr:
+            _tr.write("search", stage="③ 方案技术调研", queries=queries,
+                      hits=len(bundle.get("results") or []),
+                      results=bundle.get("results") or [],
+                      text=web_text)
 
         # 语义复用：以前抓过的相近资料直接补充进来，减少重复抓取与重复推理
         reused: list[dict] = []
@@ -483,6 +573,7 @@ class Engine:
             graph = await llm.chat_json(
                 prompts.BLUEPRINT_GRAPH_SYSTEM,
                 ctx + "\n\n请输出工作流图。", temperature=0.4, max_tokens=7000,
+                purpose="③ 方案：画工作流图",
             )
         except LLMError as e:
             yield {"type": "error", "text": f"工作流生成失败：{e}"}
@@ -510,6 +601,7 @@ class Engine:
             stack_part = await llm.chat_json(
                 prompts.BLUEPRINT_STACK_SYSTEM,
                 ctx2 + "\n\n请输出技术选型与排期。", temperature=0.4, max_tokens=7000,
+                purpose="③ 方案：技术选型与排期",
             )
         except LLMError as e:
             yield {"type": "error", "text": f"技术选型生成失败：{e}"}
@@ -701,6 +793,7 @@ class Engine:
 
 你当前职责：**方案评审主持人**。判断用户对方案是否满意，并识别他亲口点名的技术选择。""",
                 user, temperature=0.2, max_tokens=900,
+                purpose="④ 对齐：判断是否认可方案",
             )
         except LLMError as e:
             yield {"type": "error", "text": f"评审失败：{e}"}
@@ -785,6 +878,7 @@ class Engine:
             plan = await llm.chat_json(
                 prompts.EXEC_PLAN_SYSTEM, ctx + "\n\n请输出里程碑与任务拆解。",
                 temperature=0.35, max_tokens=7000,
+                purpose="⑤ 落地：任务拆解",
             )
         except LLMError as e:
             yield {"type": "error", "text": f"任务拆解失败：{e}"}
@@ -812,6 +906,7 @@ class Engine:
             code = await llm.chat_json(
                 prompts.EXEC_CODE_SYSTEM, ctx2 + "\n\n请输出接口契约与代码骨架。",
                 temperature=0.3, max_tokens=7000,
+                purpose="⑤ 落地：接口与代码骨架",
             )
         except LLMError as e:
             yield {"type": "error", "text": f"代码骨架生成失败：{e}"}
@@ -838,6 +933,9 @@ class Engine:
         report = None
         try:
             report = await verify.verify_async(prd, data, self.vectors)
+            _tr = trace.get()
+            if _tr:
+                _tr.write("verify", stage="首次自检", result=report.to_dict())
         except Exception as e:  # noqa: BLE001
             print(f"[engine] 自检失败：{e}")
 
@@ -868,6 +966,7 @@ class Engine:
                     prompts.EXEC_FIX_SYSTEM,
                     fix_ctx + "\n\n请输出修正后的完整落地包。",
                     temperature=0.3, max_tokens=7000,
+                    purpose="⑤ 落地：自检后自动修正",
                 )
                 if patched and (patched.get("tasks") or patched.get("api_spec")):
                     merged = dict(data)
@@ -878,6 +977,9 @@ class Engine:
                     data = self._sanitize_exec(merged)
                     # 重新检查
                     report = await verify.verify_async(prd, data, self.vectors)
+                    _tr = trace.get()
+                    if _tr:
+                        _tr.write("verify", stage="修正后重检", result=report.to_dict())
                     yield {
                         "type": "status",
                         "text": f"修正完成，剩余 {len(report.errors)} 处阻塞",
@@ -896,6 +998,9 @@ class Engine:
         try:
             raw = await review.review(prd, {**data, "_stack": stack})
             summary = review.summarize(raw)
+            _tr = trace.get()
+            if _tr:
+                _tr.write("review", raw=raw, summary=summary)
             if summary.get("ok"):
                 data["_review"] = summary
         except Exception as e:  # noqa: BLE001
@@ -949,7 +1054,8 @@ class Engine:
 {bundle.get('text','')[:4000]}
 
 {proxy_schema_brief()}"""
-            data = await llm.chat_json(sys_p, usr, temperature=0.3, max_tokens=1200)
+            data = await llm.chat_json(sys_p, usr, temperature=0.3, max_tokens=1200,
+                                       purpose="⑥ 联网调研：归纳检索结果")
             brief = data.get("brief") or ""
         except LLMError:
             brief = f"检索到 {len(results)} 条相关结果，可点开核对。"
@@ -1148,6 +1254,20 @@ class Engine:
         stage = p["stage"]
         user_text = (user_text or "").strip()
 
+        # 轨迹：开始记录本次调用（PM_TRACE=1 时才真正写盘）
+        tr = trace.start(pid)
+        tr.write(
+            "turn_start",
+            stage=stage,
+            action=action,
+            user_text=user_text,
+            answers=answers or [],
+            idea=p.get("idea"),
+            title=p.get("title"),
+            slots_before=(p.get("prd") or {}).get("_slots") or {},
+            memory=p.get("memory") or [],
+        )
+
         # ---- 结构化答案：直接写回槽位 ----
         # 用户在追问卡上点选/自己填的内容带 slot 传上来，
         # 这里按 slot 直接并进需求槽位，不再依赖模型二次归类。
@@ -1181,35 +1301,53 @@ class Engine:
             async for ev in self.stage_execute(pid, user_text):
                 yield ev
             return
-        if action == "research":
-            async for ev in self.stage_research(pid, user_text):
+        # auto：按阶段路由（事件流旁路记录，供轨迹审查）
+        async def _wrap(gen):
+            async for ev in gen:
+                tr.write("event", payload=ev)
                 yield ev
-            return
 
-        # auto：按阶段路由
-        if stage == "discovery":
-            async for ev in self.stage_discovery(pid, user_text, answers):
-                yield ev
-        elif stage == "prd":
-            if user_text:
-                async for ev in self.stage_prd(pid, user_text):
+        try:
+            if action == "research":
+                async for ev in _wrap(self.stage_research(pid, user_text)):
                     yield ev
-            else:
-                async for ev in self.stage_blueprint(pid, ""):
+                return
+
+            if stage == "discovery":
+                async for ev in _wrap(self.stage_discovery(pid, user_text, answers)):
                     yield ev
-        elif stage == "blueprint":
-            if user_text:
-                async for ev in self.stage_align(pid, user_text):
+            elif stage == "prd":
+                if user_text:
+                    async for ev in _wrap(self.stage_prd(pid, user_text)):
+                        yield ev
+                else:
+                    async for ev in _wrap(self.stage_blueprint(pid, "")):
+                        yield ev
+            elif stage == "blueprint":
+                if user_text:
+                    async for ev in _wrap(self.stage_align(pid, user_text)):
+                        yield ev
+                else:
+                    async for ev in _wrap(self.stage_blueprint(pid, "")):
+                        yield ev
+            elif stage == "aligned":
+                async for ev in _wrap(self.stage_execute(pid, user_text)):
                     yield ev
-            else:
-                async for ev in self.stage_blueprint(pid, ""):
+            else:  # done
+                async for ev in _wrap(self.stage_execute(pid, user_text or "根据我的新要求更新落地包")):
                     yield ev
-        elif stage == "aligned":
-            async for ev in self.stage_execute(pid, user_text):
-                yield ev
-        else:  # done
-            async for ev in self.stage_execute(pid, user_text or "根据我的新要求更新落地包"):
-                yield ev
+        finally:
+            # 放在 finally：即使客户端提前断开也能记录到这一轮的最终状态
+            try:
+                final = self._project(pid)
+                tr.write(
+                    "turn_end",
+                    stage=final["stage"],
+                    completeness=final.get("completeness"),
+                    slots_after=(final.get("prd") or {}).get("_slots") or {},
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def proxy_schema() -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from typing import Any
 
 import httpx
@@ -229,6 +230,7 @@ class LLMClient:
         max_tokens: int | None = None,
         retries: int = 2,
         expect: str = "object",
+        purpose: str = "",
     ) -> dict:
         models = [self.model]
         if self.fallback and self.fallback != self.model:
@@ -244,6 +246,11 @@ class LLMClient:
         # 所以设一个下限，避免调用方传 400 这类小值被推理吃光。
         token_budget = max(max_tokens or settings.LLM_MAX_TOKENS, MIN_JSON_TOKENS)
 
+        # 轨迹埋点（只在 PM_TRACE=1 时生效）
+        from . import trace as _trace
+
+        tr = _trace.get()
+
         async with self._sem:
             for attempt in range(total):
                 model = models[min(attempt // (retries + 1), len(models) - 1)]
@@ -256,11 +263,27 @@ class LLMClient:
                             "不要任何 markdown 围栏或说明文字，字段宁可精简也要保证 JSON 闭合完整。"
                         ),
                     })
+                t_start = time.time()
                 try:
                     raw, finish = await self._raw(
                         model, msgs, temperature=temperature,
                         max_tokens=token_budget, json_mode=True,
                     )
+                    if tr:
+                        tr.write(
+                            "llm",
+                            purpose=purpose or "未标注",
+                            model=model,
+                            attempt=attempt + 1,
+                            temperature=(settings.LLM_TEMPERATURE
+                                         if temperature is None else temperature),
+                            max_tokens=token_budget,
+                            system=system,
+                            user=user,
+                            output=raw,
+                            finish_reason=finish,
+                            ms=int((time.time() - t_start) * 1000),
+                        )
                     if finish == "length":
                         token_budget = min(token_budget * 2, 16000)
                         raise LLMError("输出被 max_tokens 截断")
@@ -270,9 +293,15 @@ class LLMClient:
                     return {"items": data}
                 except LLMError as e:
                     last_err = e
+                    if tr:
+                        tr.write("llm_error", purpose=purpose or "未标注",
+                                 model=model, attempt=attempt + 1, error=str(e))
                     await asyncio.sleep(0.5 * (attempt + 1))
                 except Exception as e:  # noqa: BLE001
                     last_err = e
+                    if tr:
+                        tr.write("llm_error", purpose=purpose or "未标注",
+                                 model=model, attempt=attempt + 1, error=str(e))
                     await asyncio.sleep(0.5 * (attempt + 1))
         raise LLMError(f"模型调用失败：{last_err}")
 

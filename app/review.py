@@ -75,7 +75,8 @@ async def review(prd: dict, ex: dict, model: str | None = None) -> dict | None:
     try:
         # 用略高的温度，避免和生成用同一套确定性路径
         return await llm.chat_json(
-            REVIEW_SYSTEM, user, temperature=0.3, max_tokens=2500
+            REVIEW_SYSTEM, user, temperature=0.3, max_tokens=2500,
+            purpose="⑦ 交叉评审（独立模型查语义矛盾）",
         )
     except LLMError as e:
         print(f"[review] 交叉评审失败（不影响交付）：{e}")

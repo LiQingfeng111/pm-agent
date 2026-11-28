@@ -87,8 +87,8 @@ async def search_repos(query: str, limit: int = 5) -> list[dict]:
     if _is_limited():
         return []
     # 词表映射出的词可能很多，GitHub 对多词查询是 AND 语义，词越多结果越少。
-    # 只用前 3 个核心词，兼顾召回与精度。
-    q = " ".join(q.split()[:3])
+    # 取前 6 个词：实测 3 个词会丢掉核心意图（见 to_repo_query 里的说明）。
+    q = " ".join(q.split()[:6])
     key = f"repo:{q}:{limit}"
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < _CACHE_TTL:
@@ -96,17 +96,48 @@ async def search_repos(query: str, limit: int = 5) -> list[dict]:
 
     params = {
         "q": q,
-        "sort": "stars",
-        "order": "desc",
+        # 用 GitHub 默认的相关度排序，不用 sort=stars。
+        #
+        # 实测对比（查询「AI agent 工作流编排框架」→ 翻译成 "AI agent"）：
+        #   sort=stars    → morluto/rea(48万星)、obra/superpowers(33万星)、
+        #                   DietrichGebert/ponytail(20万星)  ← 全是刷星空壳
+        #   best-match    → vercel/ai、microsoft/ai-agents-for-beginners、
+        #                   FlowiseAI/Flowise  ← 真实相关的项目
+        #
+        # 按星排会优先返回高星但内容空洞的仓库，对「找同类做法」没用。
+        # 相关度排序才能拿到真正能参考的项目。
         "per_page": str(max(limit, 1) * 3),
     }
     out: list[dict] = []
     try:
         async with httpx.AsyncClient(timeout=settings.SEARCH_TIMEOUT, trust_env=False) as c:
-            r = await c.get(f"{API}/search/repositories", params=params, headers=_headers())
-            if r.status_code == 200:
+            # 多词 AND 太严会零结果（实测「contract review check risk clause term」
+            # 在 GitHub 上一条都搜不到）。所以逐级放宽：6 词 → 4 词 → 2 词。
+            words = q.split()
+            attempts = []
+            for n in (6, 4, 2):
+                cand = " ".join(words[:n])
+                if cand and cand not in attempts:
+                    attempts.append(cand)
+
+            r = None
+            used_q = q
+            for cand in attempts:
+                r = await c.get(
+                    f"{API}/search/repositories",
+                    params={**params, "q": cand}, headers=_headers(),
+                )
+                if r.status_code != 200:
+                    break
+                items = (r.json().get("items") or [])
+                if items:
+                    used_q = cand
+                    break
+                # 0 结果 → 减词重试
+
+            if r is not None and r.status_code == 200:
                 data = r.json()
-                tokens = {t.lower() for t in q.split() if len(t) > 2}
+                tokens = {t.lower() for t in used_q.split() if len(t) > 2}
                 for item in data.get("items") or []:
                     repo = _parse_repo(item)
                     hay = " ".join([
@@ -122,7 +153,7 @@ async def search_repos(query: str, limit: int = 5) -> list[dict]:
                     out.append(repo)
                     if len(out) >= limit:
                         break
-            elif r.status_code in (403, 429):
+            elif r is not None and r.status_code in (403, 429):
                 _mark_limited()
                 print("[github] 触发限流，60 分钟内跳过（可配 PM_GITHUB_TOKEN 提高额度）")
     except Exception as e:  # noqa: BLE001
@@ -194,6 +225,57 @@ _ZH_EN = {
     "抽取": "extraction", "识别": "recognition", "分类": "classification",
     "语音": "speech audio", "录音": "recording audio",
     "转写": "transcription", "图文": "image text",
+
+    # --- 补充：技术架构类词汇 ---
+    # 实测缺失导致「AI agent 工作流编排框架」只翻译出 "AI agent"，
+    # 丢掉"工作流编排框架"这个核心意图，搜出来的全是无关仓库。
+    "工作流": "workflow", "编排": "orchestration", "框架": "framework",
+    "流水线": "pipeline", "调度": "scheduler", "链路": "chain",
+    "多智能体": "multi-agent", "代理": "agent", "插件": "plugin",
+    "扩展": "extension", "网关": "gateway", "中间件": "middleware",
+    "微服务": "microservice", "服务端": "server", "后端": "backend",
+    "前端": "frontend", "界面": "ui", "可视化": "visualization",
+    "部署": "deploy", "容器": "docker", "集群": "cluster",
+    "缓存": "cache", "队列": "queue", "并发": "concurrency",
+    "数据库": "database", "存储": "storage", "文件": "file",
+    "鉴权": "auth", "权限": "permission", "日志": "log",
+
+    # --- 补充：业务场景类词汇 ---
+    "合同": "contract", "法务": "legal", "采购": "procurement",
+    "报销": "expense reimbursement", "审批": "approval",
+    "考勤": "attendance", "排班": "scheduling",
+    "库存": "inventory", "订单": "order", "支付": "payment",
+    "发票": "invoice", "财务": "finance", "会计": "accounting",
+    "招聘": "recruiting", "简历": "resume", "绩效": "performance",
+    "设备": "device", "巡检": "inspection", "维修": "maintenance",
+    "预约": "booking appointment", "挂号": "registration",
+    "会议纪要": "meeting minutes", "待办事项": "todo",
+    "论文": "paper thesis", "格式": "format", "排版": "typesetting",
+    "作业": "homework assignment", "考试": "exam", "题库": "question bank",
+    "商品": "product", "电商": "ecommerce", "营销": "marketing",
+    "文案": "copywriting", "详情页": "product page",
+    "保质期": "expiry shelf-life", "原料": "ingredient material",
+    "门店": "store shop", "连锁": "chain franchise",
+    "物流": "logistics", "配送": "delivery", "仓储": "warehouse",
+    "风控": "risk control", "反欺诈": "fraud detection",
+    "情感": "sentiment", "舆情": "public opinion",
+    "标签": "tagging label", "聚类": "clustering",
+    "对话": "conversation dialog", "多轮": "multi-turn",
+    "记忆": "memory", "上下文": "context", "提示词": "prompt",
+    "微调": "fine-tuning", "评测": "evaluation benchmark",
+    "幻觉": "hallucination", "对齐": "alignment",
+
+    # --- 补充：动作与判断类词汇 ---
+    # 实测「合同审查风险条款」只翻出 contract，丢掉"审查/风险/条款"，
+    # 搜出来全是合同模板仓库，不是审查工具。
+    "审查": "review check", "检查": "check lint validation",
+    "风险": "risk", "条款": "clause term", "合规": "compliance",
+    "违规": "violation", "冲突": "conflict", "重复": "duplicate",
+    "缺失": "missing", "修复": "fix repair", "纠正": "correct",
+    "比对": "diff compare", "校验": "validate verify",
+    "打分": "scoring rating", "评级": "rating grade",
+    "判断": "judge classify", "决策": "decision",
+    "推理": "reasoning", "规划": "planning",
 }
 
 # 出现这些词说明用户想要"成品/可用的东西"，GitHub 查询里加 awesome 或直接忽略更有效
@@ -242,7 +324,15 @@ def to_repo_query(text: str) -> str:
             picked.append(w)
 
     # 一个词都没抽出来就别硬搜，交给调用方跳过 GitHub
+    #
+    # 取前 6 个词：GitHub 搜索是多词 AND 语义，词太多会查不到结果。
+    # 实测取 3 个词时「AI agent 工作流编排框架」只剩 "AI agent"，
+    # 丢掉了 workflow/orchestration 这个核心意图，搜出来全是无关仓库。
+    # 6 个词能保住主要意图，同时不至于因为 AND 过严而零结果。
     return " ".join(picked[:6])
+
+
+def find_repo_refs(texts: list[str]) -> list[str]:
     """从查询文本里识别可能的仓库名（owner/repo 形式）。"""
     found: list[str] = []
     for t in texts:

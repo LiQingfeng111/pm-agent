@@ -317,6 +317,7 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
     # 比如「会议室预约系统」库里没有对应内容，却仍然返回 8 条无关的工单分诊文章。
     # 现在改成每次都抓，两边一起排序，让真正相关的胜出。
     ext_items: list[dict] = []
+    gh_items: list[dict] = []
     fresh: list[dict] = []
     batches, gh_batches = await asyncio.gather(
         asyncio.gather(*(search(q, EXT_TOPK) for q in queries)),
@@ -324,8 +325,11 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
     )
     for q, items in zip(queries[:2], gh_batches):
         for it in items:
-            ext_items.append({**it, "query": q, "ext_rank": len(ext_items) + 1})
-            fresh.append(it)
+            rec = {**it, "query": q, "source": "github",
+                   "ext_rank": len(ext_items) + 1}
+            ext_items.append(rec)
+            gh_items.append(rec)
+            fresh.append(rec)
     for q, items in zip(queries, batches):
         for it in items:
             u = it.get("url", "")
@@ -333,6 +337,21 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
                 continue
             ext_items.append({**it, "query": q, "ext_rank": len(ext_items) + 1})
             fresh.append(it)
+
+    # ---------- GitHub 结果单独入库 ----------
+    # 修复：GitHub 走的是官方 API，不走 search()，所以结果从来没进过 search_hits。
+    # 实测 456 条记录里只有 2 条 github.com，而且是网页搜索碰巧抓到的页面，
+    # 不是 API 返回的仓库。不存的话下次同主题检索永远复用不到 GitHub。
+    if gh_items and _store is not None:
+        try:
+            for q, items in zip(queries[:2], gh_batches):
+                if items:
+                    _store.put_search_cache(
+                        f"[github] {q}", "github", items,
+                        ttl_seconds=settings.SEARCH_CACHE_TTL,
+                    )
+        except Exception as e:  # noqa: BLE001
+            print(f"[search] GitHub 结果入库失败：{type(e).__name__}: {e}")
 
     # ---------- 第三阶段：两边一起排序 ----------
     # 用 RRF 融合：库内和外部各按自己的排名贡献分数，
@@ -349,10 +368,25 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
             merged.append(it)
 
     lib_ids = [it["url"] for it in lib_items if it.get("url")]
-    ext_ids = [it["url"] for it in ext_items if it.get("url")]
+    # GitHub 单独成一路：它走官方 API，和网页搜索的相关性口径完全不同，
+    # 混在 ext_ids 里会被网页结果挤掉。实测截断到 FINAL_K 条时，
+    # GitHub 仓库经常因为"排在网页后面"被裁掉，白抓了。
+    ext_web_ids = [it["url"] for it in ext_items
+                   if it.get("url") and it.get("source") != "github"]
+    gh_ids = [it["url"] for it in gh_items if it.get("url")]
 
-    if lib_ids and ext_ids:
-        fused = hybrid.rrf_fuse([lib_ids, ext_ids], weights=[1.0, 1.0])
+    rankings = [ids for ids in (lib_ids, ext_web_ids, gh_ids) if ids]
+    if len(rankings) >= 2:
+        # 三路权重：库内 0.8 / 网页 0.8 / GitHub 0.7
+        # GitHub 略低是因为 API 只能按 star 排序，不如搜索引擎的相关性细
+        weights = []
+        if lib_ids:
+            weights.append(0.8)
+        if ext_web_ids:
+            weights.append(0.8)
+        if gh_ids:
+            weights.append(0.7)
+        fused = hybrid.rrf_fuse(rankings, weights=weights)
         order = {u: i for i, (u, _) in enumerate(fused)}
         score_map = dict(fused)
         merged.sort(key=lambda x: order.get(x.get("url", ""), 10**6))
@@ -362,8 +396,14 @@ async def deep_search(queries: list[str], top_k: int | None = None, read_pages: 
         for it in merged:
             it["rrf"] = 0.0
 
-    # 只保留最终 k 条（但库内数据不清除，仍在 expertise 库里）
-    merged = merged[: max(FINAL_K, 3)]
+    # ---- 最终截断：保证 GitHub 至少留 1 条 ----
+    # 否则 GitHub 抓了 6 条，全被网页挤掉，等于没抓。
+    head = merged[: max(FINAL_K, 3)]
+    if gh_items and not any(it.get("source") == "github" for it in head):
+        best_gh = next((it for it in merged if it.get("source") == "github"), None)
+        if best_gh:
+            head = head[:-1] + [best_gh] if len(head) >= 1 else [best_gh]
+    merged = head
     reused_count = sum(1 for it in merged if it.get("source") == "lib")
 
     # ---------- 第四阶段：新抓的结果入库 ----------

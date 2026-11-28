@@ -126,7 +126,8 @@ def check_metric_consistency(prd: dict, report: Report) -> None:
     # 踩过的坑：原来只看百分比 + 关键词，把
     # 「讲评清单使用率 ≥80%」当成了逐题准确率，
     # 算出「10 题全对上限 10.7%」，误报。
-    QUALITY_KEYS = ("准确率", "一致率", "正确率", "命中率", "召回率", "精确率")
+    QUALITY_KEYS = ("准确率", "一致率", "正确率", "命中率", "召回率", "精确率",
+                    "达标率", "通过率", "合格率", "合规率", "识别率", "判对率")
     # 这些词出现说明是运营/使用维度，不参与数学验证
     USAGE_KEYS = ("使用率", "留存", "活跃", "覆盖率", "采用率", "满意度",
                   "观看率", "打开率", "完成率")
@@ -164,6 +165,36 @@ def check_metric_consistency(prd: dict, report: Report) -> None:
             p = pct(t)
             if p and "通过率" in t and not any(k in t for k in USAGE_KEYS):
                 whole_level.append((m.get("name", ""), p))
+
+    # 再兜底一层：像「术语一致性达标率 100%」这类，
+    # 既没有「整份」也没有「通过率」字样，但要求 100% 就是整份口径。
+    # 实测漏报：「翻译准确率 98%」vs「术语一致性达标率 100%」没被算出来。
+    if not whole_level:
+        for m in metrics:
+            t = text_of(m)
+            p = pct(t)
+            if p and p >= 100 and any(k in t for k in QUALITY_KEYS) \
+                    and not any(k in t for k in USAGE_KEYS):
+                whole_level.append((m.get("name", ""), p))
+
+    # ---- 剔除「确定性规则」类指标 ----
+    # 有些 100% 指标不是概率问题，是确定性检查：
+    #   「同一术语在同篇内只出现一种译法 100%」← 查一遍译法是否相同即可
+    #   「格式合格率：标题层级结构与原文一致 99%」← 结构比对
+    # 这类指标的实现是「检查→不通过就驳回」，不存在 0.98^n 衰减，
+    # 拿它去算通过率上限是误报。实测「术语校对翻译台」因此被误报。
+    DETERMINISTIC_HINT = ("只出现一种", "只出现", "同篇内", "保持一致", "统一为",
+                          "不允许", "必须一致", "结构一致", "按规则", "确定性",
+                          "不允许出现", "只能出现")
+
+    def is_deterministic(name: str) -> bool:
+        for m in metrics:
+            if m.get("name") == name:
+                t = text_of(m)
+                return any(k in t for k in DETERMINISTIC_HINT)
+        return False
+
+    whole_level = [(n, p) for n, p in whole_level if not is_deterministic(n)]
 
     # 估算题量：从指标或功能描述里找「N 题」
     import re as _re
@@ -228,6 +259,167 @@ def check_metric_consistency(prd: dict, report: Report) -> None:
                     f"单题要 {ss:.0f} 秒，但整份只给 {ts:.0f} 秒，"
                     f"一份至少 {n_items} 题，时间上不可能",
                     "核对是不是把「人工有效工时」和「全流程墙钟时间」混在一起了",
+                )
+
+    # ---- 3. 日均处理量 × 单件耗时 vs 一个班次的工时 ----
+    #
+    # 实测漏报过的真实问题（处方审核项目）：
+    #   单张处方初审时间：160 秒 → 45 秒
+    #   审方药师日均处理量：260 张 → 500 张
+    #   → 260 × 160 秒 = 11.6 小时，一个 8 小时班次装不下
+    #   → 500 × 45 秒 = 6.25 小时，这个反而可行
+    # 也就是说「基线」和「目标」两个口径矛盾：
+    # 既然现状 260 张就要 11.6 小时，药师不可能一天都在看处方；
+    # 而目标侧 500 张只用 6.25 小时，工作量反而比基线翻倍却更省时。
+    #
+    # 这种「数量 × 单件耗时 = 总工时」的矛盾，只要两个指标同时存在于 PRD
+    # 里就能算出来，不需要理解业务。
+    import re as _re
+    import re as _re2
+
+    def count_of(text: str) -> float | None:
+        """抽「N 张/条/单/份」这类处理量。"""
+        m = _re.search(r"(\d+(?:\.\d+)?)\s*(张|条|单|份|个|件)", text)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+    def unit_secs(text: str) -> float | None:
+        """抽单件耗时（秒）。只认「每张/单张/每条」这类逐件口径。
+
+        关键：指标常写成「从 30 分钟降到 5 分钟以内」，
+        必须取「降到」之后的目标值 —— 那是工具上线后的耗时。
+        拿基线的 30 分钟去算会得出「20 份 × 30 分钟 = 10 小时」，
+        看着像矛盾，其实是把人工现状当成了工具目标。
+        实测踩坑：「日处理量 20 份 × 单份 30 分钟」误报。
+        """
+        if not any(k in text for k in ("每张", "单张", "每次", "每条",
+                                       "单份", "每份", "单个", "单条")):
+            return None
+        # 优先找「降到 X」「提升到 X」之后的部分，取目标值
+        m = _re2.search(r"(?:降到|降低到|压缩到|缩短到|提升到|达到|做到|控制在)\s*"
+                        r"(\d+(?:\.\d+)?)\s*(秒|分钟|min|s\b)", text)
+        if m:
+            try:
+                v = float(m.group(1))
+                return v * 60 if m.group(2) in ("分钟", "min") else v
+            except ValueError:
+                pass
+        return secs(text)
+
+    def baseline_pair(text: str) -> tuple[float, float] | None:
+        """抽「从 A 降到/提升到 B」两侧的数字，用于验证基线是否自洽。
+
+        实测漏报过的矛盾（处方审核项目）：
+            单张处方初审时间：从 160 秒降到 45 秒以内
+            审方药师日均处理量：从 260 张提升到 500 张
+        只校验「目标侧」是 500×45=6.25 小时，看着没问题；
+        但**基线侧** 260×160 = 11.6 小时，一个 8 小时班次装不下 ——
+        说明这两个指标的基线不是同一口径（或者日量不是纯个人产能）。
+        这种基线矛盾同样需要报出来。
+        """
+        m = _re2.search(
+            r"从\s*(\d+(?:\.\d+)?)\s*(秒|分钟|min)?\s*"
+            r"(?:降到|降低到|压缩到|缩短到|提升到|升到|达到)\s*"
+            r"(\d+(?:\.\d+)?)\s*(秒|分钟|min)", text)
+        if not m:
+            return None
+        def to_s(v: str, u: str | None) -> float:
+            f = float(v)
+            return f * 60 if u in ("分钟", "min") else f
+        return to_s(m.group(1), m.group(2)), to_s(m.group(3), m.group(4))
+
+    def baseline_volume(text: str) -> float | None:
+        """抽「从 N 张/份 提升到 M」里的基线量。"""
+        m = _re2.search(
+            r"从\s*(\d+(?:\.\d+)?)\s*(张|条|单|份|个|件)", text)
+        if m:
+            try:
+                return float(m.group(1))
+            except ValueError:
+                return None
+        return None
+
+    volume = []   # (name, count, is_daily)
+    per_unit = [] # (name, secs)
+    for m in metrics:
+        t = text_of(m)
+        c = count_of(t)
+        if c and any(k in t for k in ("日均", "每天", "每日", "班", "处理量", "产能", "看单量")):
+            # 区分日量和月量 —— 月处理量拿来除 8 小时会算出荒谬结果。
+            # 实测踩坑：「月处理量 100 份」被当日量，算出 50 小时。
+            is_daily = not any(k in t for k in ("月", "周", "季度", "年"))
+            volume.append((m.get("name", ""), c, is_daily))
+        us = unit_secs(t)
+        if us:
+            per_unit.append((m.get("name", ""), us))
+
+    # 一个班次按 8 小时算（医疗/审核类岗位的常见排班）
+    SHIFT_HOURS = 8
+
+    for vname, vc, is_daily in volume:
+        if not is_daily:
+            continue  # 非日量不参与班次验证
+        for uname, us in per_unit:
+            hours = vc * us / 3600
+            if hours > SHIFT_HOURS:
+                report.add(
+                    "error", "PRD-010",
+                    f"指标「{vname}」与「{uname}」",
+                    f"{vc:.0f} 件 × {us:.0f} 秒 = {hours:.1f} 小时，"
+                    f"超过一个 {SHIFT_HOURS} 小时班次，物理上做不完",
+                    f"核对基线数字：是不是把「日均量」和「峰值量」混了，"
+                    f"或者单件耗时算的是纯操作时间（不含等待/沟通）",
+                )
+            # 反过来也要查：占用率过低说明两个指标不是同一口径。
+            # 阈值定 3% 而不是 15% —— 实测「300 单 × 10 秒 = 0.8 小时」
+            # 这类是正常的（AI 自动分诊，人只看异常单），
+            # 不该当成问题。只有低到明显不合理时才提醒。
+            elif hours < SHIFT_HOURS * 0.03 and vc >= 100:
+                report.add(
+                    "warn", "PRD-011",
+                    f"指标「{vname}」与「{uname}」",
+                    f"{vc:.0f} 件 × {us:.0f} 秒 = 只有 {hours:.1f} 小时，"
+                    f"占用率不到班次的 3%，两者可能不是同一口径",
+                    "确认单件耗时是否只算了机器处理时间（不含人工复核和等待）",
+                )
+
+    # ---- 4. 基线侧的自洽性 ----
+    # 目标侧算通了不代表基线侧合理。实测处方项目就是这样：
+    #   目标侧 500 张 × 45 秒 = 6.25 小时 ✓ 看着没问题
+    #   基线侧 260 张 × 160 秒 = 11.6 小时 ✗ 一个班次装不下
+    # 说明「日均处理量 260」和「单张 160 秒」不是同一口径
+    # （要么 260 是团队总量，要么 160 秒只算纯操作时间）。
+    vol_base = []   # (name, count)
+    sec_base = []   # (name, baseline_secs)
+    for m in metrics:
+        t = text_of(m)
+        bv = baseline_volume(t)
+        if bv and any(k in t for k in ("日均", "每天", "每日", "处理量", "看单量")):
+            # 只在指标名/目标里排除「月/周/年」这类周期，
+            # 不要看 how 字段 —— 实测踩坑：how 里写「取上线后第 3 个月的月均值」
+            # （这是取数口径说明，不是周期），结果整条被误排除。
+            head = f"{m.get('name','')} {m.get('target','')}"
+            if not any(k in head for k in ("每月", "月均", "每周", "周均", "季度", "年均")):
+                vol_base.append((m.get("name", ""), bv))
+        bp = baseline_pair(t)
+        if bp and any(k in t for k in ("每张", "单张", "单份", "每份", "单条", "单个")):
+            sec_base.append((m.get("name", ""), bp[0]))  # 取「从 A」的 A
+
+    for vname, vc in vol_base:
+        for sname, ss in sec_base:
+            hours = vc * ss / 3600
+            if hours > SHIFT_HOURS:
+                report.add(
+                    "warn", "PRD-012",
+                    f"基线「{vname}」{vc:.0f} 件 与「{sname}」{ss:.0f} 秒",
+                    f"按现状算 {vc:.0f} × {ss:.0f} 秒 = {hours:.1f} 小时，"
+                    f"一个 {SHIFT_HOURS} 小时班次装不下，两个基线数字口径不一致",
+                    f"确认 {vc:.0f} 是单人日量还是团队总量，"
+                    f"{ss:.0f} 秒是纯操作时间还是含等待",
                 )
 
 

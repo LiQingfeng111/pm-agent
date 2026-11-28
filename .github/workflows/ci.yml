@@ -76,6 +76,9 @@ jobs:
           print(f'抓到 {len(r.errors)} 个 error, {len(r.warns)} 个 warn')
           PY
 
+      - name: PRD 自洽性规则单测
+        run: python scripts/test_prd_consistency.py
+
   frontend:
     name: 前端类型检查与构建
     runs-on: ubuntu-latest

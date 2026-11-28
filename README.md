@@ -349,6 +349,21 @@ cd webapp && npm install && npm run build   # 产物输出到 ../web
 3. 尝试加载 pgvector，失败则关闭语义检索（不影响主流程）
 4. 首次调用模型时才加载 bge-m3（约 4 秒，2.2GB）
 
+### ⚠️ 强烈建议配置 GitHub Token
+
+未配置 `PM_GITHUB_TOKEN` 时，GitHub 搜索 API 只有 **10 次/分钟**，
+跑 2-3 个项目就会触发限流（冷却 60 分钟），技术选型环节会拿不到参考仓库。
+
+配置后额度提升到 **30 次/分钟**（core 接口从 60/小时 → 5000/小时）：
+
+```bash
+# .env
+PM_GITHUB_TOKEN=ghp_xxxxxxxx
+```
+
+去 https://github.com/settings/tokens 生成，只需勾选 `public_repo`（或留空权限）。
+health 接口的 `github.search_remaining` 可以看剩余额度。
+
 ### 遇到问题
 
 | 现象 | 原因 | 解决 |

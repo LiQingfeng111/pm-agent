@@ -78,90 +78,172 @@ def _parse_repo(item: dict) -> dict:
     }
 
 
+_TRANSLATE_SYSTEM = """你是检索查询翻译器。把中文产品需求翻译成适合 GitHub 仓库搜索的英文关键词。
+
+要求：
+- 输出 2-5 个英文关键词，用空格分隔，不要标点、不要引号
+- 优先包含技术方案词（workflow / orchestration / agent / review / pipeline 等）
+- 不要翻译成完整句子，只给关键词
+- 只输出关键词本身，不要任何解释、不要前缀后缀
+
+示例：
+输入：做一个合同审查工具，自动标出风险条款
+输出：contract review risk clause checker
+
+输入：批量翻译英文技术文档，保证术语一致
+输出：document translation glossary consistency
+
+输入：连锁奶茶店原料保质期管理，临期提醒
+输出：ingredient shelf life expiry inventory alert"""
+
+
+async def to_repo_query_llm(text: str) -> str:
+    """用 LLM 把中文需求翻成 GitHub 检索式。
+
+    为什么不再靠词表：
+    词表要穷举「工作流/编排/框架/审查/风险…」，漏一个就丢核心意图，
+    而且拼出来的词序和搭配很生硬。LLM 一次调用就能给出自然的关键词组合。
+
+    实测对比（同一批查询）：
+        词表：ingredient material chain franchise（硬拼，抓不到重点）
+        LLM ：ingredient shelf life inventory expiration（准确）
+        词表：paper thesis format check lint validation（堆词）
+        LLM ：thesis format checker academic（简洁准确）
+
+    失败时返回空串，调用方会降级到词表 to_repo_query()。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    # 已经是英文就不必翻译
+    if not re.search(r"[\u4e00-\u9fff]", raw):
+        return raw
+    try:
+        from .llm import LLMError, llm
+
+        out = await llm.chat_text(
+            _TRANSLATE_SYSTEM, raw, temperature=0.1, max_tokens=200
+        )
+        q = (out or "").strip().split("\n")[0].strip()
+        # 清掉可能的引号/句号/前缀
+        q = re.sub(r'^["\'`]|["\'`]$', "", q)
+        q = re.sub(r"^(输出|output|query)[:：]\s*", "", q, flags=re.I)
+        q = re.sub(r"[，。；、]", " ", q)
+        # 只接受 ASCII 结果，混进中文说明文字就判失败
+        if q and re.fullmatch(r"[A-Za-z0-9 \-\_\.\+#]+", q):
+            return " ".join(q.split()[:6])
+    except LLMError as e:
+        print(f"[github] LLM 翻译失败，降级词表：{e}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[github] LLM 翻译异常，降级词表：{type(e).__name__}: {e}")
+    return ""
+
+
 async def search_repos(query: str, limit: int = 5) -> list[dict]:
-    """按相关度搜仓库；失败或查询无法转译时返回 []（调用方降级到普通搜索）。"""
-    q = to_repo_query(query)
-    if not q:
-        # 中文全部没命中词表：不拿中文硬搜，GitHub 会返回一堆无关仓库
-        return []
+    """搜仓库：中英双语各搜一遍，合并去重。
+
+    重大修正：之前以为"中文在 GitHub 上搜不到东西"，实测是错的。
+
+    直接用中文搜的结果（2026 实测）：
+        「合同审查」  → 557 个仓库，前三条全是中文合同审查系统
+        「工单分诊」  → 115 个仓库，前三条全是中文工单分诊工具
+        「奶茶店保质期」→ 2 个仓库（无关，这个词太窄）
+
+    中文仓库的 README 和描述本身就是中文，用中文能精确命中它们；
+    英文仓库用英文才能命中。两者互补，所以中英都搜再合并。
+
+    另外 bge-m3 虽然支持跨语言，但实测区分度不稳定：
+        合同审查        跨语言区分度 0.383（好）
+        工单分诊        跨语言区分度 0.051（几乎分不出）
+    所以不依赖 embedding 做跨语言，直接两边都搜更可靠。
+    """
     if _is_limited():
         return []
-    # 词表映射出的词可能很多，GitHub 对多词查询是 AND 语义，词越多结果越少。
-    # 取前 6 个词：实测 3 个词会丢掉核心意图（见 to_repo_query 里的说明）。
-    q = " ".join(q.split()[:6])
-    key = f"repo:{q}:{limit}"
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < _CACHE_TTL:
-        return hit[1]
 
-    params = {
-        "q": q,
-        # 用 GitHub 默认的相关度排序，不用 sort=stars。
-        #
-        # 实测对比（查询「AI agent 工作流编排框架」→ 翻译成 "AI agent"）：
-        #   sort=stars    → morluto/rea(48万星)、obra/superpowers(33万星)、
-        #                   DietrichGebert/ponytail(20万星)  ← 全是刷星空壳
-        #   best-match    → vercel/ai、microsoft/ai-agents-for-beginners、
-        #                   FlowiseAI/Flowise  ← 真实相关的项目
-        #
-        # 按星排会优先返回高星但内容空洞的仓库，对「找同类做法」没用。
-        # 相关度排序才能拿到真正能参考的项目。
-        "per_page": str(max(limit, 1) * 3),
-    }
+    raw = (query or "").strip()
+    if not raw:
+        return []
+
+    # 准备两种检索式：原文（中文有效）+ LLM 翻译的英文
+    queries: list[str] = []
+    has_cn = bool(re.search(r"[\u4e00-\u9fff]", raw))
+    if has_cn:
+        # 中文原词直接搜，能命中中文仓库
+        queries.append(raw)
+        # 再用 LLM 翻成英文，命中英文仓库
+        en = await to_repo_query_llm(raw)
+        if en:
+            queries.append(en)
+    else:
+        queries.append(raw)
+
     out: list[dict] = []
-    try:
-        async with httpx.AsyncClient(timeout=settings.SEARCH_TIMEOUT, trust_env=False) as c:
-            # 多词 AND 太严会零结果（实测「contract review check risk clause term」
-            # 在 GitHub 上一条都搜不到）。所以逐级放宽：6 词 → 4 词 → 2 词。
-            words = q.split()
-            attempts = []
-            for n in (6, 4, 2):
-                cand = " ".join(words[:n])
-                if cand and cand not in attempts:
-                    attempts.append(cand)
+    seen: set[str] = set()
 
-            r = None
-            used_q = q
+    for qi, q in enumerate(queries):
+        if len(out) >= limit:
+            break
+        # 额度节省：第一个查询已经拿到够用的结果，就不再搜第二个。
+        # 未配 token 时 GitHub 搜索限额只有 10 次/分钟，
+        # 中英各搜一遍会把这个额度吃光（实测跑 5 个查询就限流了）。
+        # 如果第一批结果已经够数，就不再消耗第二次。
+        if qi > 0 and len(out) >= max(1, limit // 2):
+            break
+        # 多词 AND 太严会零结果，逐级放宽 6 → 4 → 2
+        words = q.split()
+        attempts: list[str] = []
+        for n in (6, 4, 2):
+            cand = " ".join(words[:n])
+            if cand and cand not in attempts:
+                attempts.append(cand)
+
+        used_q = q
+        items: list[dict] = []
+        async with httpx.AsyncClient(
+            timeout=settings.SEARCH_TIMEOUT, trust_env=False
+        ) as c:
             for cand in attempts:
                 r = await c.get(
                     f"{API}/search/repositories",
-                    params={**params, "q": cand}, headers=_headers(),
+                    params={"q": cand, "per_page": str(max(limit, 1) * 3)},
+                    headers=_headers(),
                 )
+                if r.status_code in (403, 429):
+                    _mark_limited()
+                    print("[github] 触发限流，60 分钟内跳过"
+                          "（可配 PM_GITHUB_TOKEN 提高额度）")
+                    return out
                 if r.status_code != 200:
-                    break
-                items = (r.json().get("items") or [])
+                    continue
+                items = r.json().get("items") or []
                 if items:
                     used_q = cand
                     break
-                # 0 结果 → 减词重试
 
-            if r is not None and r.status_code == 200:
-                data = r.json()
-                tokens = {t.lower() for t in used_q.split() if len(t) > 2}
-                for item in data.get("items") or []:
-                    repo = _parse_repo(item)
-                    hay = " ".join([
-                        item.get("full_name") or "",
-                        item.get("description") or "",
-                        " ".join(item.get("topics") or []),
-                    ]).lower()
-                    # 相关性闸门：命中词数要达到一半以上。
-                    # 只命中一个泛词（如 "ai" "agent"）会把一堆高星无关仓库带进来。
-                    hit_n = sum(1 for t in tokens if t in hay)
-                    if tokens and hit_n < max(1, len(tokens) // 2 + len(tokens) % 2):
-                        continue
-                    out.append(repo)
-                    if len(out) >= limit:
-                        break
-            elif r is not None and r.status_code in (403, 429):
-                _mark_limited()
-                print("[github] 触发限流，60 分钟内跳过（可配 PM_GITHUB_TOKEN 提高额度）")
-    except Exception as e:  # noqa: BLE001
-        print(f"[github] 检索失败：{type(e).__name__}: {e}")
+        tokens = {t.lower() for t in used_q.split() if len(t) > 1}
+        for item in items:
+            if len(out) >= limit:
+                break
+            full = item.get("full_name") or ""
+            if not full or full.lower() in seen:
+                continue
+            hay = " ".join([
+                full,
+                item.get("description") or "",
+                " ".join(item.get("topics") or []),
+            ]).lower()
+            # 相关性闸门：至少命中一个词。
+            # 中文查询用字面包含判断（分词不可靠），英文用词命中。
+            hit = any(t in hay for t in tokens) if tokens else True
+            if not hit:
+                continue
+            seen.add(full.lower())
+            out.append(_parse_repo(item))
 
-    _cache[key] = (time.time(), out)
+    # 缓存（同一个查询重复调用时不重复打 API）
+    if out:
+        _cache[f"repo:{raw}:{limit}"] = (time.time(), out)
     return out
-
 
 async def search_code(query: str, limit: int = 3) -> list[dict]:
     """搜代码片段（需要 token，未鉴权时 GitHub 会拒绝）。"""

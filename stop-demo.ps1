@@ -54,4 +54,5 @@ if ($pgConn) {
 
 Write-Host ''
 Write-Host '服务已全部停止。' -ForegroundColor Green
+Write-Host '（浏览器里的页面不会再更新，请一并关掉那个标签页）' -ForegroundColor Yellow
 Start-Sleep -Seconds 2

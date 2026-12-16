@@ -81,7 +81,8 @@ if (Wait-Healthy 90) {
     Start-Sleep -Seconds 1
     Start-Process $Url
     Write-Host ''
-    Write-Host '浏览器已打开。这个窗口可以关掉了。' -ForegroundColor Green
+    Write-Host '浏览器已打开。' -ForegroundColor Green
+    Write-Host '（关窗口不会停后台服务，要停请点桌面上的「PM Agent 停止」）' -ForegroundColor Yellow
     Start-Sleep -Seconds 2
 } else {
     Write-Host ''
